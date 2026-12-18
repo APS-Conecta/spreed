@@ -14,6 +14,7 @@ use OCP\AppFramework\Db\QBMapper;
 use OCP\DB\Exception as DBException;
 use OCP\DB\QueryBuilder\IQueryBuilder;
 use OCP\IDBConnection;
+use SensitiveParameter;
 
 /**
  * @method Attendee mapRowToEntity(array $row)
@@ -56,7 +57,7 @@ class AttendeeMapper extends QBMapper {
 	/**
 	 * @return list<Attendee>
 	 */
-	public function getByAccessToken(string $accessToken): array {
+	public function getByAccessToken(#[SensitiveParameter] string $accessToken): array {
 		$query = $this->db->getQueryBuilder();
 		$query->select('*')
 			->from($this->getTableName())
@@ -71,7 +72,7 @@ class AttendeeMapper extends QBMapper {
 	 * @throws DoesNotExistException
 	 * @throws MultipleObjectsReturnedException
 	 */
-	public function getByRemoteIdAndToken(int $id, string $token): Attendee {
+	public function getByRemoteIdAndToken(int $id, #[SensitiveParameter] string $token): Attendee {
 		$query = $this->db->getQueryBuilder();
 		$query->select('*')
 			->from($this->getTableName())
@@ -331,6 +332,7 @@ class AttendeeMapper extends QBMapper {
 			'has_unread_thread_directs' => (bool)$row['has_unread_thread_directs'],
 			'hidden_pinned_id' => (int)$row['hidden_pinned_id'],
 			'has_scheduled_messages' => (int)$row['has_scheduled_messages'],
+			'mute_until' => (int)$row['mute_until'],
 		]);
 	}
 }

@@ -8,7 +8,10 @@
 		:name="computedName"
 		:data-nav-id="participantNavigationId"
 		class="participant"
-		:class="{ 'participant--offline': isOffline }"
+		:class="{
+			'participant--offline': isOffline,
+			'participant--raised-hand': isHandRaised,
+		}"
 		:aria-label="participantAriaLabel"
 		:actions-aria-label="participantSettingsAriaLabel"
 		forceDisplayActions
@@ -18,13 +21,13 @@
 			<AvatarWrapper
 				:id="participant.actorId"
 				:key="participant.attendeeId"
-				:token="token"
+				:token
 				:name="computedName"
 				:source="participant.actorType"
 				disableTooltip
-				:showUserStatus="showUserStatus"
+				:showUserStatus
 				:version="participant.actorAvatarVersion"
-				:preloadedUserStatus="preloadedUserStatus"
+				:preloadedUserStatus
 				:highlighted="isSpeakingStatusAvailable && isParticipantSpeaking"
 				:offline="isOffline" />
 		</template>
@@ -50,7 +53,7 @@
 			<!-- Second line: participant status message if applicable -->
 			<span
 				class="participant__status"
-				:class="{ 'participant__status--highlighted': isParticipantSpeaking }"
+				:class="{ 'participant__status--highlighted': isParticipantSpeaking && !isHandRaised }"
 				:title="statusMessage">
 				{{ statusMessage }}
 			</span>
@@ -64,7 +67,7 @@
 					variant="success"
 					:aria-label="t('spreed', 'Dial out phone')"
 					:title="t('spreed', 'Dial out phone')"
-					:disabled="disabled"
+					:disabled
 					@click="dialOutPhoneNumber">
 					<template #icon>
 						<IconPhoneDialOutline :size="20" />
@@ -75,14 +78,14 @@
 						variant="error"
 						:aria-label="t('spreed', 'Hang up phone')"
 						:title="t('spreed', 'Hang up phone')"
-						:disabled="disabled"
+						:disabled
 						@click="hangupPhoneNumber">
 						<template #icon>
 							<IconPhoneHangupOutline :size="20" />
 						</template>
 					</NcButton>
 					<DialpadPanel
-						:disabled="disabled"
+						:disabled
 						container="#tab-participants"
 						dialing
 						@dialType="dialType" />
@@ -95,6 +98,7 @@
 				class="participant__call-state"
 				:title="callIcon.title">
 				<component :is="callIcon.icon" :size="callIcon.size" />
+				<span v-if="raisedHandOrder" class="participant__raised-hand-order">{{ raisedHandOrder }}</span>
 			</span>
 
 			<!-- Grant or revoke lobby permissions (inline button) -->
@@ -127,6 +131,17 @@
 			<component :is="actionIcon" :size="20" />
 		</template>
 		<template v-if="showParticipantActions" #actions>
+			<NcActionButton
+				v-if="canForceMute"
+				key="force-mute"
+				closeAfterClick
+				@click="forceMute">
+				<template #icon>
+					<NcIconSvgWrapper :svg="IconMicrophoneOffOutline" :size="20" />
+				</template>
+				{{ t('spreed', 'Mute') }}
+			</NcActionButton>
+			<NcActionSeparator v-if="canForceMute && (attendeePin || canBeModerated || canSendCallNotification || canBePromotedToOwner || canBeDemotedFromOwner)" />
 			<!-- Information and rights -->
 			<NcActionText v-if="attendeePin" :name="t('spreed', 'Dial-in PIN')">
 				<template #icon>
@@ -337,8 +352,8 @@
 				v-if="showPermissionsOptions && permissionsEditor"
 				:actorId="participant.actorId"
 				closeAfterClick
-				:participant="participant"
-				:token="token"
+				:participant
+				:token
 				@close="permissionsEditor = false" />
 
 			<!-- Confirmation required to remove participant -->
@@ -432,6 +447,7 @@ import { formattedTime } from '../../../utils/formattedTime.ts'
 import { getDisplayNameWithFallback } from '../../../utils/getDisplayName.ts'
 import { readableNumber } from '../../../utils/readableNumber.ts'
 import { getPreloadedUserStatus, getStatusMessage } from '../../../utils/userStatus.ts'
+import { callParticipantCollection } from '../../../utils/webrtc/index.js'
 
 export default {
 	name: 'ParticipantItem',
@@ -598,6 +614,10 @@ export default {
 				}
 			}
 
+			if (this.isHandRaised) {
+				return t('spreed', 'Raised their hand')
+			}
+
 			if (this.isSpeakingStatusAvailable) {
 				return this.isParticipantSpeaking
 					? '💬 ' + t('spreed', '{time} talking …', { time: formattedTime(this.timeSpeaking, true) })
@@ -655,6 +675,14 @@ export default {
 
 			const raisedState = this.participantActivityStore.getParticipantRaisedHand(this.participant.sessionIds)
 			return raisedState.state
+		},
+
+		raisedHandOrder() {
+			if (!this.isHandRaised) {
+				return null
+			}
+
+			return this.participantActivityStore.getParticipantRaisedHandOrder(this.participant.sessionIds)
 		},
 
 		callIcon() {
@@ -901,8 +929,16 @@ export default {
 			return this.canBeModerated && !this.isModerator && this.isLobbyEnabled
 		},
 
+		canForceMute() {
+			return !this.isSelf
+				&& this.isInCall
+				&& !this.isPhoneActor
+				&& this.participant.inCall !== PARTICIPANT.CALL_FLAG.DISCONNECTED
+				&& [PARTICIPANT.TYPE.OWNER, PARTICIPANT.TYPE.MODERATOR].includes(this.currentParticipant.participantType)
+		},
+
 		showParticipantActions() {
-			return this.canBeModerated || this.canSendCallNotification || this.canBePromotedToOwner || this.canBeDemotedFromOwner
+			return this.canForceMute || this.canBeModerated || this.canSendCallNotification || this.canBePromotedToOwner || this.canBeDemotedFromOwner
 		},
 
 		preloadedUserStatus() {
@@ -963,6 +999,14 @@ export default {
 		t,
 
 		formattedTime,
+
+		forceMute() {
+			callParticipantCollection.callParticipantModels
+				.filter((model) => {
+					return this.sessionIds.includes(model.attributes.nextcloudSessionId)
+				})
+				.forEach((model) => model.forceMute())
+		},
 
 		participantTypeIsModerator(participantType) {
 			return [PARTICIPANT.TYPE.OWNER, PARTICIPANT.TYPE.MODERATOR, PARTICIPANT.TYPE.GUEST_MODERATOR].includes(participantType)
@@ -1224,11 +1268,22 @@ export default {
 		button, button * {
 			cursor: pointer;
 		}
+	}
 
-		.avatardiv .avatardiv__user-status {
-			inset-inline-end: -2px !important;
-			bottom: -2px !important;
+	&--raised-hand > :deep(.list-item) {
+		background-color: var(--color-warning);
+
+		// NcListItem hover/focus selector is heavier; !important avoids copying its internal :not() chain
+		&:is(:hover, :focus-within, :has(:active), :has(:focus-visible)) {
+			background-color: var(--color-warning-hover) !important;
 		}
+	}
+
+	&--raised-hand &__call-state,
+	&--raised-hand &__status,
+	&--raised-hand &__user-badge,
+	&--raised-hand &__user-icon {
+		color: var(--color-warning-text);
 	}
 
 	&--offline &__user-name {
@@ -1272,7 +1327,13 @@ export default {
 		height: 100%;
 		display: flex;
 		align-items: center;
+		gap: 2px;
 		color: var(--color-text-maxcontrast);
+	}
+
+	&__raised-hand-order {
+		font-weight: bold;
+		font-variant-numeric: tabular-nums;
 	}
 
 	:deep(.list-item-content__actions > .critical) {

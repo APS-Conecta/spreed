@@ -20,11 +20,13 @@ use OCA\Talk\Matrix\Client\Exception\ForbiddenException;
 use OCA\Talk\Matrix\Client\Exception\MatrixException;
 use OCA\Talk\Matrix\Client\Exception\UnknownTokenException;
 use OCA\Talk\Matrix\Client\Html\MarkdownToHtml;
+use OCA\Talk\Matrix\Client\Model\Member;
 use OCA\Talk\Matrix\Client\Model\PowerLevels;
 use OCA\Talk\Matrix\Model\Account;
 use OCA\Talk\Matrix\Model\AccountMapper;
 use OCA\Talk\Matrix\Model\EventMap;
 use OCA\Talk\Matrix\Model\EventMapMapper;
+use OCA\Talk\Matrix\Model\MatrixMemberMapper;
 use OCA\Talk\Matrix\Model\MatrixRoom;
 use OCA\Talk\Matrix\Model\MatrixRoomMapper;
 use OCA\Talk\Matrix\Sync\RoomSyncService;
@@ -57,6 +59,7 @@ class SendService {
 		private readonly AccountService $accountService,
 		private readonly AccountMapper $accountMapper,
 		private readonly MatrixRoomMapper $roomMapper,
+		private readonly MatrixMemberMapper $memberMapper,
 		private readonly EventMapMapper $eventMapMapper,
 		private readonly RoomSyncService $roomSyncService,
 		private readonly CryptoService $cryptoService,
@@ -291,6 +294,8 @@ class SendService {
 			$client->kick($matrixRoom->getMatrixRoomId(), $targetId);
 			return '';
 		});
+		// Room keys of the next messages must not be shared with the kicked user before the sync brings the leave
+		$this->memberMapper->setMembership((string)$matrixRoom->getId(), $targetId, Member::LEAVE);
 	}
 
 	/**
@@ -351,7 +356,7 @@ class SendService {
 		} catch (DoesNotExistException) {
 			throw new SendException('message', Http::STATUS_NOT_FOUND);
 		}
-		if ($matrixRoom->getEncrypted() && !$this->cryptoService->isAvailable()) {
+		if ($matrixRoom->getEncrypted() && (!$this->cryptoService->isAvailable() || !$matrixRoom->canSend())) {
 			throw new SendException('encrypted', Http::STATUS_BAD_REQUEST);
 		}
 
@@ -490,13 +495,16 @@ class SendService {
 		} catch (DoesNotExistException) {
 			throw new SendException('message', Http::STATUS_NOT_FOUND);
 		}
-		if ($sendsEvents && $matrixRoom->getEncrypted() && !$this->cryptoService->isAvailable()) {
+		if ($sendsEvents && $matrixRoom->getEncrypted() && (!$this->cryptoService->isAvailable() || !$matrixRoom->canSend())) {
 			throw new SendException('encrypted', Http::STATUS_BAD_REQUEST);
 		}
 
 		$attendee = $participant->getAttendee();
 		$account = $attendee->getActorType() === Attendee::ACTOR_USERS ? $this->accountService->getForUser($attendee->getActorId()) : null;
 		if ($account === null || $account->getStatus() !== Account::STATUS_ACTIVE) {
+			throw new SendException('account', Http::STATUS_FORBIDDEN);
+		}
+		if ($matrixRoom->getAccountId() !== (string)$account->getId()) {
 			throw new SendException('account', Http::STATUS_FORBIDDEN);
 		}
 		return [$matrixRoom, $account];
@@ -569,8 +577,17 @@ class SendService {
 	protected function sendRoomEvent(Account $account, MatrixRoom $matrixRoom, string $type, array $content): string {
 		return $this->send($account, function (Client $client, string $transactionId) use ($account, $matrixRoom, $type, $content): string {
 			if ($matrixRoom->getEncrypted()) {
-				// ponytail: members are fetched for every encrypted event, cache them when big rooms make sending slow
-				$members = $client->getRoomMembers($matrixRoom->getMatrixRoomId());
+				if ($matrixRoom->getMembersOutdated()) {
+					// The sync did not load the full member list yet
+					$members = $client->getRoomMembers($matrixRoom->getMatrixRoomId());
+				} else {
+					$members = [];
+					foreach ($this->memberMapper->getForRoom((string)$matrixRoom->getId()) as $mxid => $member) {
+						if ($member->getMembership() === Member::JOIN || $member->getMembership() === Member::INVITE) {
+							$members[] = (string)$mxid;
+						}
+					}
+				}
 				$content = $this->cryptoService->encryptRoomEvent($account, $client, $matrixRoom->getMatrixRoomId(), $members, $type, $content, $matrixRoom->getRotationPeriodMs(), $matrixRoom->getRotationPeriodMsgs());
 				$type = 'm.room.encrypted';
 			}

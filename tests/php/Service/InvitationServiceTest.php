@@ -14,9 +14,11 @@ use OCA\Talk\Room;
 use OCA\Talk\Service\InvitationService;
 use OCA\Talk\Service\ParticipantService;
 use OCP\App\IAppManager;
+use OCP\AppFramework\Services\IAppConfig;
 use OCP\Federation\ICloudId;
 use OCP\Federation\ICloudIdManager;
 use OCP\IConfig;
+use OCP\IGroup;
 use OCP\IGroupManager;
 use OCP\IPhoneNumberUtil;
 use OCP\IUser;
@@ -35,6 +37,7 @@ class InvitationServiceTest extends TestCase {
 	protected ParticipantService&MockObject $participantService;
 	protected IConfig&MockObject $serverConfig;
 	protected Config&MockObject $talkConfig;
+	protected IAppConfig&MockObject $appConfig;
 	protected IEmailValidator&MockObject $emailValidator;
 	protected InvitationService $service;
 
@@ -50,6 +53,7 @@ class InvitationServiceTest extends TestCase {
 		$this->participantService = $this->createMock(ParticipantService::class);
 		$this->serverConfig = $this->createMock(IConfig::class);
 		$this->talkConfig = $this->createMock(Config::class);
+		$this->appConfig = $this->createMock(IAppConfig::class);
 		$this->emailValidator = $this->createMock(IEmailValidator::class);
 
 		$this->service = new InvitationService(
@@ -68,7 +72,6 @@ class InvitationServiceTest extends TestCase {
 
 	public function testPhoneInvitationsAreRejectedWhenCreatingClassifiedConversation(): void {
 		$currentUser = $this->createStub(IUser::class);
-		// SIP is fully available, only the classified flag must reject the number
 		$this->talkConfig->method('isSIPConfigured')->willReturn(true);
 		$this->talkConfig->method('canUserDialOutSIP')->willReturn(true);
 		$this->phoneNumberUtil->expects(self::never())
@@ -89,7 +92,15 @@ class InvitationServiceTest extends TestCase {
 		$currentUser = $this->createStub(IUser::class);
 		$room = $this->createMock(Room::class);
 		$room->method('isClassified')->willReturn(true);
-		$this->talkConfig->method('isSIPConfigured')->willReturn(true);
+
+		// when Config::SIP_BRIDGE_DIALIN_INFO and Config::SIP_BRIDGE_SECRET both are not empty, SIP is configured
+		$this->appConfig
+			->method('getAppValueString')
+			->willReturnCallback(fn (string $key): string => match ($key) {
+				Config::SIP_BRIDGE_DIALIN_INFO => Config::SIP_BRIDGE_DIALIN_INFO,
+				Config::SIP_BRIDGE_SHARED_SECRET => Config::SIP_BRIDGE_SHARED_SECRET,
+			});
+
 		$this->talkConfig->method('canUserDialOutSIP')->willReturn(true);
 		$this->phoneNumberUtil->expects(self::never())
 			->method('convertToStandardFormat');
@@ -220,5 +231,56 @@ class InvitationServiceTest extends TestCase {
 
 		self::assertSame(['+491601234567' => '+491601234567'], $invitationList->getPhoneNumbers());
 		self::assertFalse($invitationList->hasInvalidInvitations());
+	}
+
+	public function testUserAndGroupInvitationsAreAcceptedWithoutUser(): void {
+		$user = $this->createMock(IUser::class);
+		$this->userManager->method('get')->willReturn($user);
+		$group = $this->createMock(IGroup::class);
+		$this->groupManager->method('get')->willReturn($group);
+
+		$invitationList = $this->service->validateInvitations(
+			[
+				'users' => ['user-id'],
+				'groups' => ['group-id'],
+			],
+			null,
+		);
+
+		self::assertTrue($invitationList->hasValidInvitations());
+		self::assertFalse($invitationList->hasInvalidInvitations());
+		self::assertSame(['user-id' => $user], $invitationList->getUsers());
+		self::assertSame(['group-id' => $group], $invitationList->getGroup());
+	}
+
+	public function testInvitationsRequiringAnActingUserAreRejectedWithoutUser(): void {
+		$this->appManager->expects(self::never())
+			->method('isEnabledForUser');
+		$this->cloudIdManager->expects(self::never())
+			->method('resolveCloudId');
+		$this->federationManager->expects(self::never())
+			->method('isAllowedToInvite');
+		$this->phoneNumberUtil->expects(self::never())
+			->method('convertToStandardFormat');
+
+		$invitationList = $this->service->validateInvitations(
+			[
+				'teams' => ['team-id'],
+				'federated_users' => ['remote-user@remote.example.tld'],
+				'phones' => ['+491601234567'],
+			],
+			null,
+		);
+
+		self::assertFalse($invitationList->hasValidInvitations());
+		self::assertTrue($invitationList->hasInvalidInvitations());
+		self::assertSame(
+			[
+				'federated_users' => ['remote-user@remote.example.tld'],
+				'teams' => ['team-id'],
+				'phones' => ['+491601234567'],
+			],
+			$invitationList->getInvalidList(),
+		);
 	}
 }

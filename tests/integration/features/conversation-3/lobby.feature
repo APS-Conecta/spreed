@@ -19,17 +19,35 @@ Feature: conversation-3/lobby
     Then signaling server received the following requests
       | token | data |
       | room  | {"type":"message","message":{"data":{"type":"chat","chat":{"refresh":true}}}} |
-      | room  | {"type":"update","update":{"properties":{"name":"Private conversation","type":2,"lobby-state":1,"lobby-timer":null,"read-only":0,"listable":0,"active-since":null,"sip-enabled":0,"description":""}}} |
+      | room  | {"type":"update","update":{"properties":{"name":"Private conversation","type":2,"lobby-state":1,"lobby-timer":0,"read-only":0,"listable":0,"active-since":0,"sip-enabled":0,"description":""}}} |
     And reset signaling server requests
     And user "participant1" sets lobby state for room "room" to "no lobby" with 200 (v4)
     Then signaling server received the following requests
       | token | data |
       | room  | {"type":"message","message":{"data":{"type":"chat","chat":{"refresh":true}}}} |
-      | room  | {"type":"update","update":{"properties":{"name":"Private conversation","type":2,"lobby-state":0,"lobby-timer":null,"read-only":0,"listable":0,"active-since":null,"sip-enabled":0,"description":""}}} |
+      | room  | {"type":"update","update":{"properties":{"name":"Private conversation","type":2,"lobby-state":0,"lobby-timer":0,"read-only":0,"listable":0,"active-since":0,"sip-enabled":0,"description":""}}} |
     And user "participant2" sets lobby state for room "room" to "non moderators" with 200 (v4)
     And user "participant2" sets lobby state for room "room" to "no lobby" with 200 (v4)
     And user "participant3" sets lobby state for room "room" to "non moderators" with 403 (v4)
     And user "participant3" sets lobby state for room "room" to "no lobby" with 403 (v4)
+
+  Scenario: chat relay does not send message content while the lobby is active
+    Given signaling server is started
+    Given user "participant1" creates room "room" (v4)
+      | roomType | 2 |
+      | roomName | room |
+    And user "participant1" adds user "participant2" to room "room" with 200 (v4)
+    And reset signaling server requests
+    When user "participant1" sends message "Without lobby" to room "room" with 201
+    Then signaling server received the following requests
+      | token | data |
+      | room  | {"type":"message","message":{"data":{"type":"chat","chat":{"refresh":true,"comment":[]}}}} |
+    And user "participant1" sets lobby state for room "room" to "non moderators" with 200 (v4)
+    And reset signaling server requests
+    When user "participant1" sends message "With lobby" to room "room" with 201
+    Then signaling server received the following requests
+      | token | data |
+      | room  | {"type":"message","message":{"data":{"type":"chat","chat":{"refresh":true}}}} |
 
   Scenario: set lobby state in public room
     Given user "participant1" creates room "room" (v4)

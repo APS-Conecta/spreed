@@ -7,17 +7,22 @@
 	<NcListItem
 		:name="item.displayName"
 		:title="item.displayName"
-		:active="item.token === selectedRoom?.token"
+		:active="isSelected"
 		:bold="exposeMessagesRef && !!item.unreadMessages"
 		:counterNumber="exposeMessagesRef ? item.unreadMessages : 0"
-		:counterType="counterType"
+		:counterType
 		@click="onClick">
 		<template #icon>
 			<ConversationIcon
 				:key="item.token"
-				:item="item"
-				:hideFavorite="!item?.attendeeId"
-				:hideCall="!item?.attendeeId" />
+				:item />
+		</template>
+		<template #name>
+			<template v-if="item.attendeeId && item.hasCall">
+				<IconVideo :size="15" fillColor="#E9322D" />
+				<span class="hidden-visually">{{ t('spreed', 'Call in progress') }}</span>
+			</template>
+			<span class="text"> {{ item.displayName }} </span>
 		</template>
 		<template v-if="conversationInformation.message" #subname>
 			<span class="conversation__subname" :title="conversationInformation.title">
@@ -40,8 +45,10 @@
 </template>
 
 <script>
-import { inject, ref, toRefs } from 'vue'
+import { t } from '@nextcloud/l10n'
+import { computed, inject, ref, toRefs } from 'vue'
 import NcListItem from '@nextcloud/vue/components/NcListItem'
+import IconVideo from 'vue-material-design-icons/Video.vue' // Filled for better indication
 import ConversationIcon from './../../ConversationIcon.vue'
 import { useConversationInfo } from '../../../composables/useConversationInfo.ts'
 
@@ -50,6 +57,7 @@ export default {
 
 	components: {
 		ConversationIcon,
+		IconVideo,
 		NcListItem,
 	},
 
@@ -77,7 +85,8 @@ export default {
 
 	setup(props) {
 		const { item } = toRefs(props)
-		const selectedRoom = inject('selectedRoom', null)
+		const selectedRooms = inject('selectedRooms', null)
+		const isSelected = computed(() => !!selectedRooms?.value.some((room) => room.token === item.value.token))
 		const exposeDescriptionRef = inject('exposeDescription', ref(false))
 		const exposeMessagesRef = inject('exposeMessages', ref(false))
 		const { counterType, conversationInformation } = useConversationInfo({
@@ -87,7 +96,7 @@ export default {
 		})
 
 		return {
-			selectedRoom,
+			isSelected,
 			counterType,
 			conversationInformation,
 			exposeMessagesRef,
@@ -95,6 +104,8 @@ export default {
 	},
 
 	methods: {
+		t,
+
 		onClick() {
 			this.$emit('click', this.item)
 		},
@@ -103,6 +114,17 @@ export default {
 </script>
 
 <style lang="scss" scoped>
+:deep(.list-item-content__name) {
+	display: flex;
+	gap: calc(var(--default-grid-baseline) / 2);
+}
+
+.text {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
 .conversation__subname {
 	display: flex;
 	gap: var(--default-grid-baseline);

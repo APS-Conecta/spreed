@@ -17,9 +17,11 @@ use OCA\Talk\Model\Attendee;
 use OCA\Talk\Model\AttendeeMapper;
 use OCA\Talk\Model\Invitation;
 use OCA\Talk\Model\Message;
+use OCA\Talk\Model\Poll;
 use OCA\Talk\Participant;
 use OCA\Talk\Room;
 use OCA\Talk\Service\AttachmentService;
+use OCA\Talk\Service\ConversationFolderService;
 use OCA\Talk\Service\ParticipantService;
 use OCA\Talk\Service\PollService;
 use OCA\Talk\Service\RoomService;
@@ -30,6 +32,7 @@ use OCP\BackgroundJob\IJobList;
 use OCP\Collaboration\Reference\IReferenceManager;
 use OCP\Comments\IComment;
 use OCP\Comments\ICommentsManager;
+use OCP\DB\Exception as DBException;
 use OCP\EventDispatcher\IEventDispatcher;
 use OCP\ICache;
 use OCP\ICacheFactory;
@@ -63,6 +66,7 @@ class ChatManagerTest extends TestCase {
 	protected Notifier&MockObject $notifier;
 	protected ITimeFactory&MockObject $timeFactory;
 	protected AttachmentService&MockObject $attachmentService;
+	protected ConversationFolderService&MockObject $conversationFolderService;
 	protected IReferenceManager&MockObject $referenceManager;
 	protected ILimiter&MockObject $rateLimiter;
 	protected IRequest&MockObject $request;
@@ -87,6 +91,7 @@ class ChatManagerTest extends TestCase {
 		$this->notifier = $this->createMock(Notifier::class);
 		$this->timeFactory = $this->createMock(ITimeFactory::class);
 		$this->attachmentService = $this->createMock(AttachmentService::class);
+		$this->conversationFolderService = $this->createMock(ConversationFolderService::class);
 		$this->referenceManager = $this->createMock(IReferenceManager::class);
 		$this->rateLimiter = $this->createMock(ILimiter::class);
 		$this->jobList = $this->createMock(IJobList::class);
@@ -132,6 +137,7 @@ class ChatManagerTest extends TestCase {
 					$cacheFactory,
 					$this->timeFactory,
 					$this->attachmentService,
+					$this->conversationFolderService,
 					$this->referenceManager,
 					$this->rateLimiter,
 					$this->request,
@@ -158,6 +164,7 @@ class ChatManagerTest extends TestCase {
 			$cacheFactory,
 			$this->timeFactory,
 			$this->attachmentService,
+			$this->conversationFolderService,
 			$this->referenceManager,
 			$this->rateLimiter,
 			$this->request,
@@ -290,6 +297,26 @@ class ChatManagerTest extends TestCase {
 		$return = $this->chatManager->sendMessage($chat, $participant, 'users', $userId, $message, $creationDateTime, $replyTo, $referenceId, false);
 
 		$this->assertCommentEquals($commentExpected, $return);
+	}
+
+	public function testSendMessageAsFlowBotUpdatesLastMessage(): void {
+		$creationDateTime = new \DateTime();
+		$comment = $this->newCommentFromArray([
+			'actorType' => Attendee::ACTOR_BOTS,
+			'actorId' => 'participant1',
+			'creationDateTime' => $creationDateTime,
+			'message' => 'message',
+		]);
+		$this->commentsManager->method('create')->willReturn($comment);
+
+		$chat = $this->createMock(Room::class);
+		$chat->method('getId')->willReturn(1234);
+
+		$this->roomService->expects($this->once())
+			->method('setLastMessage')
+			->with($chat, $comment);
+
+		$this->chatManager->sendMessage($chat, null, Attendee::ACTOR_BOTS, 'participant1', 'message', $creationDateTime);
 	}
 
 	public function testGetHistory(): void {
@@ -482,6 +509,7 @@ class ChatManagerTest extends TestCase {
 			'has_unread_thread_directs' => false,
 			'hidden_pinned_id' => 0,
 			'has_scheduled_messages' => 0,
+			'mute_until' => 0,
 		]);
 		$chat = $this->createMock(Room::class);
 		$chat->expects($this->any())
@@ -565,6 +593,7 @@ class ChatManagerTest extends TestCase {
 			'has_unread_thread_directs' => false,
 			'hidden_pinned_id' => 0,
 			'has_scheduled_messages' => 0,
+			'mute_until' => 0,
 		]);
 		$chat = $this->createMock(Room::class);
 		$chat->expects($this->any())
@@ -622,6 +651,194 @@ class ChatManagerTest extends TestCase {
 		$this->assertSame($systemMessage, $chatManager->deleteMessage($chat, $comment, $participant, $date));
 	}
 
+	public static function dataDeleteMessageConversationFolderFile(): array {
+		return [
+			'user' => [Attendee::ACTOR_USERS, 'user', null, [['user', 'T0k3N', 42]]],
+			'guest uploading into the Guests folder' => [Attendee::ACTOR_GUESTS, 'guest', 'alice', [['alice', 'T0k3N', 42]]],
+			'user with a quota of 0' => [Attendee::ACTOR_USERS, 'user', 'alice', [['alice', 'T0k3N', 42]]],
+			'guest without owner' => [Attendee::ACTOR_GUESTS, 'guest', null, []],
+		];
+	}
+
+	#[DataProvider('dataDeleteMessageConversationFolderFile')]
+	public function testDeleteMessageConversationFolderFile(string $actorType, string $actorId, ?string $owner, array $moves): void {
+		$mapper = new AttendeeMapper(\OCP\Server::get(IDBConnection::class));
+		$attendee = $mapper->createAttendeeFromRow([
+			'a_id' => 1,
+			'room_id' => 123,
+			'actor_type' => Attendee::ACTOR_USERS,
+			'actor_id' => 'user',
+			'display_name' => 'user-display',
+			'pin' => '',
+			'participant_type' => Participant::USER,
+			'favorite' => true,
+			'notification_level' => Participant::NOTIFY_MENTION,
+			'notification_calls' => Participant::NOTIFY_CALLS_ON,
+			'last_joined_call' => 0,
+			'last_read_message' => 0,
+			'last_mention_message' => 0,
+			'last_mention_direct' => 0,
+			'read_privacy' => Participant::PRIVACY_PUBLIC,
+			'permissions' => Attendee::PERMISSIONS_DEFAULT,
+			'access_token' => '',
+			'remote_id' => '',
+			'phone_number' => '',
+			'call_id' => '',
+			'invited_cloud_id' => '',
+			'state' => Invitation::STATE_ACCEPTED,
+			'unread_messages' => 0,
+			'last_attendee_activity' => 0,
+			'archived' => 0,
+			'important' => 0,
+			'sensitive' => 0,
+			'tag_ids' => null,
+			'has_unread_threads' => false,
+			'has_unread_thread_mentions' => false,
+			'has_unread_thread_directs' => false,
+			'hidden_pinned_id' => 0,
+			'has_scheduled_messages' => 0,
+			'mute_until' => 0,
+		]);
+		$chat = $this->createMock(Room::class);
+		$chat->expects($this->any())
+			->method('getId')
+			->willReturn(1234);
+		$chat->expects($this->any())
+			->method('getToken')
+			->willReturn('T0k3N');
+		$participant = new Participant($chat, $attendee, null);
+
+		$date = new \DateTime();
+
+		$comment = $this->createMock(IComment::class);
+		$comment->method('getId')
+			->willReturn('123456');
+		$comment->method('getVerb')
+			->willReturn('object_shared');
+		$comment->expects($this->once())
+			->method('getMessage')
+			->willReturn(json_encode(['message' => 'file_shared', 'parameters' => array_filter(['fileId' => '42', 'owner' => $owner])]));
+		$comment->expects($this->once())
+			->method('setMessage');
+		$comment->expects($this->once())
+			->method('setVerb')
+			->with('comment_deleted');
+
+		$comment->method('getActorType')
+			->willReturn($actorType);
+		$comment->method('getActorId')
+			->willReturn($actorId);
+
+		$this->shareManager->expects($this->never())
+			->method('deleteShare');
+
+		$calls = [];
+		$this->conversationFolderService->expects($this->exactly(count($moves)))
+			->method('moveToDeletedFolder')
+			->willReturnCallback(function (string $ownerId, string $token, int $fileId) use (&$calls): void {
+				$calls[] = [$ownerId, $token, $fileId];
+			});
+
+		$this->commentsManager->expects($this->once())
+			->method('save')
+			->with($comment);
+
+		$systemMessage = $this->createStub(IComment::class);
+
+		$chatManager = $this->getManager(['addSystemMessage']);
+		$chatManager->expects($this->once())
+			->method('addSystemMessage')
+			->with($chat, $participant, Attendee::ACTOR_USERS, 'user', $this->anything(), $this->anything(), false, null, $comment)
+			->willReturn($systemMessage);
+
+		$this->assertSame($systemMessage, $chatManager->deleteMessage($chat, $comment, $participant, $date));
+		$this->assertSame($moves, $calls);
+	}
+
+	public function testDeleteExpiredMessagesMovesConversationFolderAttachments(): void {
+		$folderAttachment = $this->createMock(IComment::class);
+		$folderAttachment->method('getActorType')->willReturn(Attendee::ACTOR_USERS);
+		$folderAttachment->method('getActorId')->willReturn('user');
+		$folderAttachment->method('getMessage')
+			->willReturn(json_encode(['message' => 'file_shared', 'parameters' => ['fileId' => '42']]));
+
+		$guestAttachment = $this->createMock(IComment::class);
+		$guestAttachment->method('getActorType')->willReturn(Attendee::ACTOR_GUESTS);
+		$guestAttachment->method('getActorId')->willReturn('guest');
+		$guestAttachment->method('getMessage')
+			->willReturn(json_encode(['message' => 'file_shared', 'parameters' => ['fileId' => '43', 'owner' => 'alice']]));
+
+		$fileShare = $this->createMock(IComment::class);
+		$fileShare->method('getActorType')->willReturn(Attendee::ACTOR_USERS);
+		$fileShare->method('getActorId')->willReturn('user');
+		$fileShare->method('getMessage')
+			->willReturn(json_encode(['message' => 'file_shared', 'parameters' => ['share' => '23']]));
+
+		$this->commentsManager->method('getExpiredObjectSharedMessages')
+			->willReturn([
+				['token' => 'T0k3N', 'comment' => $folderAttachment],
+				['token' => 'T0k3N', 'comment' => $guestAttachment],
+				['token' => 'T0k3N', 'comment' => $fileShare],
+			]);
+
+		$calls = [];
+		$this->conversationFolderService->expects($this->exactly(2))
+			->method('moveToDeletedFolder')
+			->willReturnCallback(function (string $ownerId, string $token, int $fileId) use (&$calls): void {
+				$calls[] = [$ownerId, $token, $fileId];
+			});
+
+		$this->commentsManager->expects($this->once())
+			->method('deleteCommentsExpiredAtObject')
+			->with('chat', '');
+
+		$this->chatManager->deleteExpiredMessages();
+		$this->assertSame([['user', 'T0k3N', 42], ['alice', 'T0k3N', 43]], $calls);
+	}
+
+	public function testDeleteExpiredMessagesContinuesAfterShareDeletionFailure(): void {
+		$now = new \DateTime();
+		$this->timeFactory->method('getDateTime')
+			->willReturn($now);
+
+		$fileShare = $this->createMock(IComment::class);
+		$fileShare->method('getActorType')->willReturn(Attendee::ACTOR_USERS);
+		$fileShare->method('getActorId')->willReturn('user');
+		$fileShare->method('getMessage')
+			->willReturn(json_encode(['message' => 'file_shared', 'parameters' => ['share' => '23']]));
+
+		$this->commentsManager->method('getExpiredObjectSharedMessages')
+			->willReturn([['token' => 'T0k3N', 'comment' => $fileShare]]);
+
+		$share = $this->createMock(IShare::class);
+		$share->method('getExpirationDate')
+			->willReturn((clone $now)->sub(new \DateInterval('PT1S')));
+		$this->shareProvider->method('getShareById')
+			->with('23')
+			->willReturn($share);
+		$exception = new DBException('Deadlock');
+		$this->shareProvider->expects($this->once())
+			->method('delete')
+			->with($share)
+			->willThrowException($exception);
+
+		$this->logger->expects($this->once())
+			->method('error')
+			->with('Failed to delete share {shareId} of expired message', ['shareId' => '23', 'exception' => $exception]);
+
+		$this->commentsManager->expects($this->once())
+			->method('deleteCommentsExpiredAtObject')
+			->with('chat', '');
+		$this->attachmentService->expects($this->once())
+			->method('deleteExpired')
+			->with($now);
+		$this->pollService->expects($this->once())
+			->method('deleteExpired')
+			->with($now);
+
+		$this->chatManager->deleteExpiredMessages();
+	}
+
 	public function testDeleteMessageFileShareNotFound(): void {
 		$mapper = new AttendeeMapper(\OCP\Server::get(IDBConnection::class));
 		$attendee = $mapper->createAttendeeFromRow([
@@ -658,6 +875,7 @@ class ChatManagerTest extends TestCase {
 			'has_unread_thread_directs' => false,
 			'hidden_pinned_id' => 0,
 			'has_scheduled_messages' => 0,
+			'mute_until' => 0,
 		]);
 		$chat = $this->createMock(Room::class);
 		$chat->expects($this->any())
@@ -691,6 +909,51 @@ class ChatManagerTest extends TestCase {
 
 		$this->expectException(ShareNotFound::class);
 		$this->assertSame($systemMessage, $chatManager->deleteMessage($chat, $comment, $participant, $date));
+	}
+
+	public static function dataRemovePollOnMessageDelete(): array {
+		return [
+			'other user' => [false, 'other', false],
+			'poll creator' => [false, 'creator', true],
+			'moderator' => [true, 'other', true],
+		];
+	}
+
+	#[DataProvider('dataRemovePollOnMessageDelete')]
+	public function testRemovePollOnMessageDelete(bool $isModerator, string $actorId, bool $expectDeletion): void {
+		$chat = $this->createMock(Room::class);
+		$chat->method('getId')
+			->willReturn(1234);
+
+		$attendee = new Attendee();
+		$attendee->setActorType(Attendee::ACTOR_USERS);
+		$attendee->setActorId($actorId);
+		$participant = $this->createMock(Participant::class);
+		$participant->method('hasModeratorPermissions')
+			->willReturn($isModerator);
+		$participant->method('getAttendee')
+			->willReturn($attendee);
+
+		$poll = new Poll();
+		$poll->setId(42);
+		$poll->setActorType(Attendee::ACTOR_USERS);
+		$poll->setActorId('creator');
+		$poll->setStatus(Poll::STATUS_CLOSED);
+		$this->pollService->method('getPoll')
+			->with(1234, 42)
+			->willReturn($poll);
+
+		$this->commentsManager->expects($expectDeletion ? $this->once() : $this->never())
+			->method('searchForObjects')
+			->willReturn([]);
+		$this->pollService->expects($expectDeletion ? $this->once() : $this->never())
+			->method('deleteByPollId')
+			->with(42);
+
+		$this->getManager()->removePollOnMessageDelete($chat, $participant, [
+			'message' => 'object_shared',
+			'parameters' => ['objectType' => 'talk-poll', 'objectId' => '42'],
+		], new \DateTime());
 	}
 
 	public function testClearHistory(): void {
@@ -756,6 +1019,7 @@ class ChatManagerTest extends TestCase {
 		$comment->method('getActorType')->willReturn(Attendee::ACTOR_USERS);
 		$comment->method('getActorId')->willReturn('author');
 		$comment->method('getMetaData')->willReturn([Message::METADATA_SILENT => true]);
+		$comment->method('getMessage')->willReturn('Original message');
 
 		$this->dispatcher->expects($this->once())
 			->method('dispatchTyped')
@@ -808,6 +1072,31 @@ class ChatManagerTest extends TestCase {
 	public function testSearchIsPartOfConversationNameOrAtAll(string $search, string $roomDisplayName, bool $expected): void {
 		$actual = self::invokePrivate($this->chatManager, 'searchIsPartOfConversationNameOrAtAll', [$search, $roomDisplayName]);
 		$this->assertEquals($expected, $actual);
+	}
+
+	public static function dataGetActorParticipantTypeMetaData(): array {
+		return [
+			'owner' => [Participant::OWNER, 'alice', [Message::METADATA_ACTOR_PARTICIPANT_TYPE => Participant::OWNER]],
+			'user' => [Participant::USER, 'alice', [Message::METADATA_ACTOR_PARTICIPANT_TYPE => Participant::USER]],
+			'no participant' => [null, 'alice', []],
+			'participant is not the actor' => [Participant::OWNER, 'bob', []],
+		];
+	}
+
+	#[DataProvider('dataGetActorParticipantTypeMetaData')]
+	public function testGetActorParticipantTypeMetaData(?int $participantType, string $actorId, array $expected): void {
+		$participant = null;
+		if ($participantType !== null) {
+			$attendee = Attendee::fromRow([
+				'actor_type' => Attendee::ACTOR_USERS,
+				'actor_id' => 'alice',
+				'participant_type' => $participantType,
+			]);
+			$participant = new Participant($this->createMock(Room::class), $attendee, null);
+		}
+
+		$actual = self::invokePrivate($this->chatManager, 'getActorParticipantTypeMetaData', [$participant, Attendee::ACTOR_USERS, $actorId]);
+		$this->assertSame($expected, $actual);
 	}
 
 	public static function dataAddConversationNotify(): array {
@@ -945,5 +1234,23 @@ class ChatManagerTest extends TestCase {
 			[[json_encode(['parameters' => ['share' => 'notExists']])], 0],
 			[[json_encode(['parameters' => ['share' => 1]])], 1],
 		];
+	}
+
+	public function testDeleteExpiredMessages(): void {
+		$now = new \DateTime();
+		$this->timeFactory->method('getDateTime')
+			->willReturn($now);
+
+		$this->commentsManager->expects($this->once())
+			->method('deleteCommentsExpiredAtObject')
+			->with('chat', '');
+		$this->attachmentService->expects($this->once())
+			->method('deleteExpired')
+			->with($now);
+		$this->pollService->expects($this->once())
+			->method('deleteExpired')
+			->with($now);
+
+		$this->chatManager->deleteExpiredMessages();
 	}
 }

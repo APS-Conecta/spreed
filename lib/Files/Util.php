@@ -79,12 +79,12 @@ class Util {
 		return $this->publicAccessLists[$fileId] === true;
 	}
 
-	public function canGuestAccessFile(string $shareToken): bool {
+	public function canGuestAccessFile(#[\SensitiveParameter] string $shareToken): bool {
 		try {
 			$share = $this->shareManager->getShareByToken($shareToken);
 			if ($share->getPassword() !== null) {
-				$shareId = $this->session->get('public_link_authenticated');
-				if ($share->getId() !== $shareId) {
+				$shareIds = $this->session->get('public_link_authenticated');
+				if (!is_array($shareIds) || !in_array($share->getId(), $shareIds, true)) {
 					throw new ShareNotFound();
 				}
 			}

@@ -110,7 +110,7 @@ class CloudFederationProviderTalk implements ICloudFederationProvider, ISignedCl
 			$this->logger->debug('Received a federation invite but federation is disabled');
 			throw new ProviderCouldNotAddShareException('Server does not support talk federation', '', Http::STATUS_SERVICE_UNAVAILABLE);
 		}
-		if (!$this->appConfig->getAppValueBool('federation_incoming_enabled', true)) {
+		if (!$this->appConfig->getAppValueBool(Config::FEDERATION_INCOMING_ENABLED)) {
 			$this->logger->warning('Received a federation invite but incoming federation is disabled');
 			throw new ProviderCouldNotAddShareException('Server does not support talk federation', '', Http::STATUS_SERVICE_UNAVAILABLE);
 		}
@@ -130,6 +130,10 @@ class CloudFederationProviderTalk implements ICloudFederationProvider, ISignedCl
 		$shareWith = $share->getShareWith();
 		$remoteId = $share->getProviderId();
 		$roomToken = $share->getResourceName();
+		if (!preg_match('/^[a-z0-9]{4,30}$/', $roomToken)) {
+			$this->logger->debug('Received a federation invite with an invalid room token.');
+			throw new ProviderCouldNotAddShareException('roomToken is not a valid room token', '', Http::STATUS_BAD_REQUEST);
+		}
 		$roomName = $share->getProtocol()['roomName'];
 		$roomDefaultPermissions = $share->getProtocol()['roomDefaultPermissions'] ?? Attendee::PERMISSIONS_DEFAULT;
 		if (isset($share->getProtocol()['invitedCloudId'])) {
@@ -209,6 +213,7 @@ class CloudFederationProviderTalk implements ICloudFederationProvider, ISignedCl
 			FederationManager::NOTIFICATION_PARTICIPANT_MODIFIED => $this->participantModified((int)$providerId, $notification),
 			FederationManager::NOTIFICATION_ROOM_MODIFIED => $this->roomModified((int)$providerId, $notification),
 			FederationManager::NOTIFICATION_MESSAGE_POSTED => $this->messagePosted((int)$providerId, $notification),
+			FederationManager::NOTIFICATION_REACTION_ADDED => $this->reactionAdded((int)$providerId, $notification),
 			default => throw new BadRequestException([$notificationType]),
 		};
 	}
@@ -587,6 +592,70 @@ class CloudFederationProviderTalk implements ICloudFederationProvider, ISignedCl
 	}
 
 	/**
+	 * @param int $remoteAttendeeId
+	 * @param array{remoteServerUrl: string, sharedSecret: string, remoteToken: string, reactionData: array{remoteMessageId: int, actorType: string, actorId: string, actorDisplayName: string, reaction: string, creationDatetime: string}} $notification
+	 * @return array
+	 * @throws ActionNotSupportedException
+	 * @throws AuthenticationFailedException
+	 * @throws ShareNotFound
+	 */
+	private function reactionAdded(int $remoteAttendeeId, array $notification): array {
+		$reactionData = $notification['reactionData'] ?? null;
+		if (!is_array($reactionData)
+			|| !isset($reactionData['remoteMessageId'], $reactionData['actorType'], $reactionData['actorId'], $reactionData['actorDisplayName'], $reactionData['reaction'], $reactionData['creationDatetime'])
+			|| !is_int($reactionData['remoteMessageId'])
+			|| !is_string($reactionData['actorType'])
+			|| !is_string($reactionData['actorId'])
+			|| !is_string($reactionData['actorDisplayName'])
+			|| !is_string($reactionData['reaction'])) {
+			throw new BadRequestException(['reactionData']);
+		}
+		try {
+			new \DateTime((string)$reactionData['creationDatetime']);
+		} catch (\Exception) {
+			throw new BadRequestException(['creationDatetime']);
+		}
+
+		$invite = $this->getByRemoteAttendeeAndValidate($notification['remoteServerUrl'], $remoteAttendeeId, $notification['sharedSecret']);
+		try {
+			$room = $this->manager->getRoomById($invite->getLocalRoomId());
+		} catch (RoomNotFoundException) {
+			throw new ShareNotFound(FederationManager::OCM_RESOURCE_NOT_FOUND);
+		}
+
+		// Sanity check to make sure the room is a remote room
+		if (!$room->isFederatedConversation() || $room->getRemoteToken() !== $notification['remoteToken']) {
+			throw new ShareNotFound(FederationManager::OCM_RESOURCE_NOT_FOUND);
+		}
+
+		try {
+			$participant = $this->participantService->getParticipantWithActiveSession($room, $invite->getUserId());
+		} catch (ParticipantNotFoundException) {
+			// Not accepted the invite yet
+			return [];
+		}
+
+		try {
+			$message = $this->pcmService->findByRemote(
+				$notification['remoteServerUrl'],
+				$notification['remoteToken'],
+				$reactionData['remoteMessageId'],
+			);
+		} catch (DoesNotExistException) {
+			try {
+				$message = $this->pcmService->syncRemoteMessage($room, $participant, $reactionData['remoteMessageId']);
+			} catch (\InvalidArgumentException|CannotReachRemoteException) {
+				$this->logger->info('Failed to sync chat message #' . $reactionData['remoteMessageId'] . ' for reaction notification from host ' . $notification['remoteServerUrl']);
+				return [];
+			}
+		}
+
+		$this->federationChatNotifier->handleReaction($room, $participant, $message, $notification['reactionData']);
+
+		return [];
+	}
+
+	/**
 	 * @throws AuthenticationFailedException
 	 * @throws ActionNotSupportedException
 	 * @throws ShareNotFound
@@ -608,7 +677,7 @@ class CloudFederationProviderTalk implements ICloudFederationProvider, ISignedCl
 		if ($attendee->getActorType() !== Attendee::ACTOR_FEDERATED_USERS) {
 			throw new ShareNotFound(FederationManager::OCM_RESOURCE_NOT_FOUND);
 		}
-		if ($attendee->getAccessToken() !== $sharedSecret) {
+		if (!hash_equals((string)$attendee->getAccessToken(), $sharedSecret)) {
 			throw new AuthenticationFailedException();
 		}
 		return $attendee;

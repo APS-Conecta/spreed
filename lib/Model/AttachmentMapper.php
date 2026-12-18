@@ -10,6 +10,7 @@ namespace OCA\Talk\Model;
 
 use OCP\AppFramework\Db\QBMapper;
 use OCP\AppFramework\Db\TTransactional;
+use OCP\Comments\ICommentsManager;
 use OCP\DB\QueryBuilder\IQueryBuilder;
 use OCP\IDBConnection;
 
@@ -49,7 +50,7 @@ class AttachmentMapper extends QBMapper {
 			->where($query->expr()->eq('room_id', $query->createNamedParameter($roomId, IQueryBuilder::PARAM_INT)))
 			->andWhere($query->expr()->eq('object_type', $query->createNamedParameter($objectType)))
 			->setMaxResults($limit)
-			->orderBy('id', 'DESC');
+			->orderBy('message_id', 'DESC');
 
 		if ($offset > 0) {
 			$query->andWhere($query->expr()->lt('message_id', $query->createNamedParameter($offset)));
@@ -58,10 +59,27 @@ class AttachmentMapper extends QBMapper {
 		return $this->findEntities($query);
 	}
 
+	public function deleteExpired(\DateTime $dateTime): void {
+		$query = $this->db->getQueryBuilder();
+		$query->delete($this->getTableName())
+			->where($query->expr()->lte('expire_date', $query->createNamedParameter($dateTime, IQueryBuilder::PARAM_DATETIME_MUTABLE)));
+
+		$query->executeStatement();
+	}
+
 	public function deleteByMessageId(int $messageId): void {
 		$query = $this->db->getQueryBuilder();
 		$query->delete($this->getTableName())
 			->where($query->expr()->eq('message_id', $query->createNamedParameter($messageId, IQueryBuilder::PARAM_INT)));
+
+		$query->executeStatement();
+	}
+
+	public function deleteByMessageIdAndType(int $messageId, string $objectType): void {
+		$query = $this->db->getQueryBuilder();
+		$query->delete($this->getTableName())
+			->where($query->expr()->eq('message_id', $query->createNamedParameter($messageId, IQueryBuilder::PARAM_INT)))
+			->andWhere($query->expr()->eq('object_type', $query->createNamedParameter($objectType)));
 
 		$query->executeStatement();
 	}
@@ -74,5 +92,15 @@ class AttachmentMapper extends QBMapper {
 		$this->atomic(static function () use ($query): void {
 			$query->executeStatement();
 		}, $this->db);
+	}
+
+	public function neutralizeDeletedUser(string $actorType, string $actorId): void {
+		$update = $this->db->getQueryBuilder();
+		$update->update($this->getTableName())
+			->set('actor_type', $update->createNamedParameter(ICommentsManager::DELETED_USER))
+			->set('actor_id', $update->createNamedParameter(ICommentsManager::DELETED_USER))
+			->where($update->expr()->eq('actor_type', $update->createNamedParameter($actorType)))
+			->andWhere($update->expr()->eq('actor_id', $update->createNamedParameter($actorId)));
+		$update->executeStatement();
 	}
 }

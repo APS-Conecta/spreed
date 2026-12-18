@@ -11,12 +11,15 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { createStore } from 'vuex'
 import LeftSidebar from './LeftSidebar.vue'
 import router from '../../__mocks__/router.js'
+import BrowserStorage from '../../services/BrowserStorage.js'
 import { localCapabilities } from '../../services/CapabilitiesManager.ts'
 import { searchListedConversations } from '../../services/conversationsService.ts'
+import { fetchTags } from '../../services/conversationTagsService.ts'
 import { autocompleteQuery } from '../../services/coreService.ts'
 import { EventBus } from '../../services/EventBus.ts'
 import storeConfig from '../../store/storeConfig.js'
 import { useActorStore } from '../../stores/actor.ts'
+import { useTokenStore } from '../../stores/token.ts'
 import { findNcActionButton, findNcButton, generateOCSResponse } from '../../test-helpers.js'
 import { requestTabLeadership } from '../../utils/requestTabLeadership.js'
 
@@ -107,6 +110,7 @@ describe('LeftSidebar.vue', () => {
 
 	afterEach(() => {
 		localCapabilities.spreed.config.conversations['can-create'] = true
+		BrowserStorage.removeItem('recentTokens')
 		vi.clearAllMocks()
 	})
 
@@ -218,6 +222,72 @@ describe('LeftSidebar.vue', () => {
 			expect(fetchConversationsAction).toHaveBeenCalled()
 		})
 
+		describe('with conversation in several tag sections', () => {
+			const tags = [
+				{ id: 'fav', name: 'Favorites', type: 'favorites', sortOrder: 0, collapsed: false },
+				{ id: 'tag1', name: 'Tag 1', type: 'custom', sortOrder: 1, collapsed: false },
+				{ id: 'tag2', name: 'Tag 2', type: 'custom', sortOrder: 2, collapsed: false },
+				{ id: 'other', name: 'Other', type: 'other', sortOrder: 3, collapsed: false },
+			]
+
+			beforeEach(async () => {
+				conversationsListMock.mockImplementation(() => [{
+					id: 100,
+					token: 't100',
+					lastActivity: 100,
+					isFavorite: true,
+					isArchived: false,
+					tagIds: ['tag1', 'tag2'],
+					unreadMessages: 0,
+					name: 'one',
+					displayName: 'one',
+				}])
+				await router.push({ name: 'conversation', params: { token: 't100' } })
+			})
+
+			afterEach(async () => {
+				BrowserStorage.removeItem('conversationTags')
+				await router.push({ name: 'root' })
+			})
+
+			/**
+			 * Map rendered list to { [tag name]: ['active' | 'item'] }
+			 *
+			 * @param {object} wrapper - mounted LeftSidebar
+			 */
+			function getRenderedSections(wrapper) {
+				const names = tags.filter((tag) => tag.type !== 'other').map((tag) => tag.name)
+				const sections = {}
+				let current
+				for (const element of wrapper.findAll('.tag-header, .conversation')) {
+					if (element.classes('tag-header')) {
+						current = names[Object.keys(sections).length]
+						sections[current] = []
+					} else {
+						sections[current].push(element.classes('conversation--active') ? 'active' : 'item')
+					}
+				}
+				return sections
+			}
+
+			test.each([
+				[[false, false, false], { Favorites: ['active'], 'Tag 1': ['item'], 'Tag 2': ['item'] }],
+				[[true, false, false], { Favorites: [], 'Tag 1': ['active'], 'Tag 2': ['item'] }],
+				[[true, true, false], { Favorites: [], 'Tag 1': [], 'Tag 2': ['active'] }],
+				[[false, true, true], { Favorites: ['active'], 'Tag 1': [], 'Tag 2': [] }],
+				[[true, true, true], { Favorites: ['active'], 'Tag 1': [], 'Tag 2': [] }],
+			])('shows active conversation once (collapsed: favorites, tag1, tag2 = %j)', async (collapsed, expected) => {
+				fetchTags.mockReturnValueOnce(generateOCSResponse({
+					payload: tags.map((tag, index) => ({ ...tag, collapsed: collapsed[index] ?? false })),
+				}))
+
+				const wrapper = mountComponent()
+				await flushPromises()
+
+				expect(getRenderedSections(wrapper)).toEqual(expected)
+			})
+		})
+
 		describe('in a tab that is not the leader', () => {
 			let restoreConversationsAction
 
@@ -264,6 +334,7 @@ describe('LeftSidebar.vue', () => {
 				token: 't100',
 				lastActivity: 100,
 				isFavorite: false,
+				isArchived: false,
 				name: 'one',
 				displayName: 'the searched one by display name',
 			}, {
@@ -271,6 +342,7 @@ describe('LeftSidebar.vue', () => {
 				token: 't200',
 				lastActivity: 80,
 				isFavorite: false,
+				isArchived: false,
 				name: 'searched by name',
 				displayName: 'another one',
 			}, {
@@ -278,6 +350,7 @@ describe('LeftSidebar.vue', () => {
 				token: 't300',
 				lastActivity: 120,
 				isFavorite: true,
+				isArchived: false,
 				name: 'excluded',
 				displayName: 'excluded from results',
 			}]
@@ -455,6 +528,39 @@ describe('LeftSidebar.vue', () => {
 				})
 			})
 
+			test('shows recently opened conversations on top', async () => {
+				useTokenStore().addRecentToken('t200')
+
+				const wrapper = await testSearch(SEARCH_TERM, [], [])
+
+				const captionsEls = wrapper.find('.scroller').findAll('.app-navigation-caption')
+				expect(captionsEls.at(0).text()).toBe('Recent conversations')
+				expect(captionsEls.at(1).text()).toBe('Conversations')
+
+				const conversationNames = wrapper.find('.scroller').findAllComponents({ name: 'ConversationItem' })
+					.map((item) => item.props('item').token)
+				expect(conversationNames).toEqual(['t200', 't100'])
+			})
+
+			test('shows recently opened conversations except the current one when focusing the empty search box', async () => {
+				const tokenStore = useTokenStore()
+				tokenStore.addRecentToken('t100')
+				tokenStore.addRecentToken('t300')
+				tokenStore.updateToken('t300')
+
+				const wrapper = mountComponent()
+				await flushPromises()
+
+				await wrapper.findComponent({ name: 'SearchBox' }).find('input[type="text"]').trigger('focus')
+
+				const captionsEls = wrapper.find('.scroller').findAll('.app-navigation-caption')
+				expect(captionsEls.map((caption) => caption.text())).toEqual(['Recent conversations', 'Conversations'])
+
+				const conversationNames = wrapper.find('.scroller').findAllComponents({ name: 'ConversationItem' })
+					.map((item) => item.props('item').token)
+				expect(conversationNames).toEqual(['t100', 't300', 't200'])
+			})
+
 			test('only shows user search results when cannot create conversations', async () => {
 				localCapabilities.spreed.config.conversations['can-create'] = false
 
@@ -615,6 +721,20 @@ describe('LeftSidebar.vue', () => {
 			const wrapper = mountComponent()
 			const newConversationbutton = findNcActionButton(wrapper, 'Create a new conversation')
 			expect(newConversationbutton.exists()).toBeFalsy()
+		})
+		test('lists the Matrix entry below the entries for this Nextcloud', () => {
+			localCapabilities.spreed.config.matrix.enabled = true
+
+			try {
+				const wrapper = mountComponent()
+				const matrixEl = findNcActionButton(wrapper, 'Create or join a Matrix room').element
+				const items = Array.from(matrixEl.parentElement.children)
+				const separatorIndex = items.findIndex((item) => item.getAttribute('role') === 'separator')
+				expect(separatorIndex).toBeGreaterThan(-1)
+				expect(items.indexOf(matrixEl)).toBeGreaterThan(separatorIndex)
+			} finally {
+				localCapabilities.spreed.config.matrix.enabled = false
+			}
 		})
 	})
 

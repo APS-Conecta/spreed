@@ -237,6 +237,9 @@ export type setConversationListableParams = Required<operations['room-set-listab
 export type setConversationListableResponse = ApiResponse<operations['room-set-listable']['responses'][200]['content']['application/json']>
 export type setConversationMentionsPermissionsParams = Required<operations['room-set-mention-permissions']>['requestBody']['content']['application/json']
 export type setConversationMentionsPermissionsResponse = ApiResponse<operations['room-set-mention-permissions']['responses'][200]['content']['application/json']>
+export type setConversationGuestUploadsParams = Required<operations['room-set-guest-uploads']>['requestBody']['content']['application/json']
+export type setConversationGuestUploadsResponse = ApiResponse<operations['room-set-guest-uploads']['responses'][200]['content']['application/json']>
+export type getConversationGuestUploadsResponse = ApiResponse<operations['room-get-guest-uploads']['responses'][200]['content']['application/json']>
 export type setConversationPermissionsParams = Required<operations['room-set-permissions']>['requestBody']['content']['application/json']
 export type setConversationPermissionsResponse = ApiResponse<operations['room-set-permissions']['responses'][200]['content']['application/json']>
 export type setConversationMessageExpirationParams = Required<operations['room-set-message-expiration']>['requestBody']['content']['application/json']
@@ -395,6 +398,17 @@ export type importEmailsResponse = ApiResponse<operations['room-import-emails-as
 
 // Chats
 export type Mention = RichObject<'server' | 'call-type' | 'icon-url'> & { 'mention-id'?: string }
+// Rich object of a 'call' reference (TalkReferenceProvider)
+export type CallReference = Pick<RichObjectParameter, 'id' | 'name' | 'call-type' | 'message-id'> & {
+	link: string
+	description?: string
+	'avatar-version'?: string
+	'user-id'?: string
+	'actor-type'?: string
+	'actor-id'?: string
+	'actor-display-name'?: string
+	timestamp?: string
+}
 export type File = RichObject<'size' | 'path' | 'link' | 'mimetype' | 'preview-available'> & {
 	etag: string
 	permissions: string
@@ -492,6 +506,7 @@ export type certificateExpirationResponse = ApiResponse<operationsAdmin['certifi
 
 // Matrix
 export type MatrixHomeserver = componentsAdmin['schemas']['MatrixHomeserver']
+export type MatrixLinkHomeserver = components['schemas']['MatrixLinkHomeserver']
 export type addMatrixHomeserverParams = Required<operationsAdmin['matrix_admin-add-homeserver']>['requestBody']['content']['application/json']
 export type updateMatrixHomeserverParams = Required<operationsAdmin['matrix_admin-update-homeserver']>['requestBody']['content']['application/json']
 export type getMatrixHomeserversResponse = ApiResponse<operationsAdmin['matrix_admin-list-homeservers']['responses'][200]['content']['application/json']>
@@ -507,6 +522,12 @@ export type createMatrixRoomParams = Required<operations['matrix_room-create-roo
 export type createMatrixRoomResponse = ApiResponse<operations['matrix_room-create-room']['responses'][201]['content']['application/json']>
 export type joinMatrixRoomParams = Required<operations['matrix_room-join-room']>['requestBody']['content']['application/json']
 export type joinMatrixRoomResponse = ApiResponse<operations['matrix_room-join-room']['responses'][200]['content']['application/json']>
+export type MatrixDirectoryRoom = components['schemas']['MatrixDirectoryRoom']
+export type MatrixDirectoryUser = components['schemas']['MatrixDirectoryUser']
+export type searchMatrixRoomsParams = operations['matrix_room-search-rooms']['parameters']['query']
+export type searchMatrixRoomsResponse = ApiResponse<operations['matrix_room-search-rooms']['responses'][200]['content']['application/json']>
+export type searchMatrixUsersParams = operations['matrix_room-search-users']['parameters']['query']
+export type searchMatrixUsersResponse = ApiResponse<operations['matrix_room-search-users']['responses'][200]['content']['application/json']>
 export type checkMatrixConnectionResponse = ApiResponse<operations['matrix_account-check-connection']['responses'][200]['content']['application/json']>
 export type reloginMatrixAccountParams = Required<operations['matrix_account-relogin-account']>['requestBody']['content']['application/json']
 export type reloginMatrixAccountResponse = ApiResponse<operations['matrix_account-relogin-account']['responses'][200]['content']['application/json']>
@@ -597,9 +618,13 @@ export type getRoomDataByShareTokenResponse = ApiResponse<operations['files_inte
 export type createVideoVerificationRoomParams = Required<operations['public_share_auth-create-room']>['requestBody']['content']['application/json']
 export type createVideoVerificationRoomResponse = ApiResponse<operations['public_share_auth-create-room']['responses'][201]['content']['application/json']>
 
-// AI Summary
+// Task Processing API
 export type {
 	TaskProcessingResponse,
+	TaskProcessingScheduleParams,
+	TaskProcessingScheduleResponse,
+	TaskProcessingTaskType,
+	TaskProcessingTaskTypesResponse,
 } from './core.ts'
 
 // Teams (circles)
@@ -691,6 +716,12 @@ export type {
 	AutocompleteResult,
 } from './core.ts'
 
+// Reference API
+export type {
+	ReferenceResolveParams,
+	ReferenceResolveResponse,
+} from './core.ts'
+
 // Unified Search API
 export type {
 	SearchMessagePayload,
@@ -712,6 +743,7 @@ export type {
 	createFileFromTemplateResponse,
 	FileTemplate,
 	getFileTemplatesListResponse,
+	TemplateFile,
 } from './core.ts'
 
 // Files sharing API
@@ -723,15 +755,10 @@ export type {
 // Files upload helper types
 // FIXME might change or be reworked with fileUploadStore migration
 export type UploadFile = {
-	file: File & {
-		name: string
-		type: string
-		size: number
-		lastModified?: number
-		webkitRelativePath?: string
-	}
+	file: globalThis.File
 	sharePath?: string
 	status?: string
+	uploadProgress?: number
 	talkMetaData?: string
 	temporaryMessage: ChatMessage
 	totalSize?: number

@@ -472,6 +472,7 @@ Feature: federation/chat
     Then user "participant2" has the following notifications
       | app    | object_type | object_id                | subject                                                                | message     |
 
+  @skip35
   Scenario: Reaction on federated chat messages
     Given user "participant1" creates room "room" (v4)
       | roomType | 2 |
@@ -497,9 +498,9 @@ Feature: federation/chat
       | actorType       | actorId                  | actorDisplayName         | reaction |
       | users           | participant1             | participant1-displayname | 🚀       |
     And using server "REMOTE"
-    # Currently reaction notifications are not supported in federation
     Then user "participant2" has the following notifications
-      | app    | object_type | object_id                | subject                                                                | message     |
+      | app    | object_type | object_id             | subject                                                                           | message   |
+      | spreed | chat        | LOCAL::room/Message 1 | participant1-displayname reacted with 🚀 to your message in conversation room | Message 1 |
     And user "participant2" react with "🚀" on message "Message 1" to room "LOCAL::room" with 201
       | actorType       | actorId                   | actorDisplayName         | reaction |
       | federated_users | participant1@{$LOCAL_URL} | participant1-displayname | 🚀       |
@@ -599,6 +600,37 @@ Feature: federation/chat
       | room        | actorType       | actorId                   | actorDisplayName         | message  | messageParameters |
       | LOCAL::room | federated_users | participant1@{$LOCAL_URL} | participant1-displayname | {object} | "IGNORE" |
 
+  @skip35
+  Scenario: Get file preview through the own server
+    Given user "participant1" creates room "room" (v4)
+      | roomType | 2 |
+      | roomName | room |
+    And user "participant1" adds federated_user "participant2" to room "room" with 200 (v4)
+    And using server "REMOTE"
+    And user "participant2" has the following invitations (v1)
+      | remoteServerUrl | remoteToken | state | inviterCloudId     | inviterDisplayName       |
+      | LOCAL           | room        | 0     | participant1@LOCAL | participant1-displayname |
+    And user "participant2" accepts invite to room "room" of server "LOCAL" with 200 (v1)
+      | id          | name | type | remoteServer | remoteToken |
+      | LOCAL::room | room | 2    | LOCAL        | room        |
+    And using server "LOCAL"
+    And user "participant1" shares "welcome.txt" with room "room" with OCS 100
+    When user "participant1" sends message "Message 1" to room "room" with 201
+    And using server "REMOTE"
+    Then user "participant2" sees the following messages in room "LOCAL::room" with 200
+      | room        | actorType       | actorId                   | actorDisplayName         | message   | messageParameters |
+      | LOCAL::room | federated_users | participant1@{$LOCAL_URL} | participant1-displayname | Message 1 | []                |
+      | LOCAL::room | federated_users | participant1@{$LOCAL_URL} | participant1-displayname | {file}    | "IGNORE"          |
+    And user "participant2" gets the file preview of message "shared::file::welcome.txt" in room "LOCAL::room" with 200 as "image/png"
+    # Content is only served for media files
+    And user "participant2" gets the file content of message "shared::file::welcome.txt" in room "LOCAL::room" with 404
+    # Not a file message
+    And user "participant2" gets the file preview of message "Message 1" in room "LOCAL::room" with 404
+    # Not a participant
+    And user "participant3" gets the file preview of message "shared::file::welcome.txt" in room "LOCAL::room" with 404
+    And using server "LOCAL"
+    And user "participant3" gets the file preview of message "shared::file::welcome.txt" in room "room" with 404
+
   @skip32
   Scenario: Pin handling as a federated user
     Given user "participant1" creates room "room" (v4)
@@ -650,3 +682,22 @@ Feature: federation/chat
     Then user "participant2" is participant of the following rooms (v4)
       | id          | type | lastPinnedId | hiddenPinnedId |
       | LOCAL::room | 2    | EMPTY        | EMPTY          |
+
+  Scenario: Federated users can only rename their own threads
+    Given user "participant1" creates room "room" (v4)
+      | roomType | 2 |
+      | roomName | room |
+    And user "participant1" adds federated_user "participant2" to room "room" with 200 (v4)
+    Given using server "REMOTE"
+    And user "participant2" has the following invitations (v1)
+      | remoteServerUrl | remoteToken | state | inviterCloudId     | inviterDisplayName       |
+      | LOCAL           | room        | 0     | participant1@LOCAL | participant1-displayname |
+    And user "participant2" accepts invite to room "room" of server "LOCAL" with 200 (v1)
+      | id          | name | type | remoteServer | remoteToken |
+      | LOCAL::room | room | 2    | LOCAL        | room        |
+    And using server "LOCAL"
+    And user "participant1" sends thread "Thread 1" with message "Message 1" to room "room" with 201
+    Given using server "REMOTE"
+    And user "participant2" sends thread "Thread 2" with message "Message 2" to room "LOCAL::room" with 201
+    Then user "participant2" renames thread "Thread 1" to "No permissions" in room "LOCAL::room" with 403
+    And user "participant2" renames thread "Thread 2" to "My own thread" in room "LOCAL::room" with 200

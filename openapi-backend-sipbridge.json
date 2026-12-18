@@ -117,7 +117,10 @@
                                 "type": "object",
                                 "required": [
                                     "allowed",
-                                    "conversation-subfolders"
+                                    "conversation-subfolders",
+                                    "default-allow-edit",
+                                    "default-original-quality",
+                                    "guest-uploads"
                                 ],
                                 "properties": {
                                     "allowed": {
@@ -131,6 +134,18 @@
                                     "conversation-subfolders": {
                                         "type": "boolean",
                                         "description": "Whether per-conversation subfolders are used for attachments"
+                                    },
+                                    "default-allow-edit": {
+                                        "type": "boolean",
+                                        "description": "Whether shared files are editable by default"
+                                    },
+                                    "default-original-quality": {
+                                        "type": "boolean",
+                                        "description": "Whether images are uploaded in original quality by default"
+                                    },
+                                    "guest-uploads": {
+                                        "type": "boolean",
+                                        "description": "Whether moderators can let participants without storage upload files"
                                     }
                                 }
                             },
@@ -277,7 +292,9 @@
                                     "typing-privacy",
                                     "summary-threshold",
                                     "style",
-                                    "matterbridge-enabled"
+                                    "matterbridge-enabled",
+                                    "mobile-preload-chat",
+                                    "moderators-edit-messages"
                                 ],
                                 "properties": {
                                     "max-length": {
@@ -320,6 +337,14 @@
                                     "matterbridge-enabled": {
                                         "type": "boolean",
                                         "description": "Whether Matterbridge is enabled"
+                                    },
+                                    "mobile-preload-chat": {
+                                        "type": "boolean",
+                                        "description": "Whether mobile clients should preload the chat messages of conversations"
+                                    },
+                                    "moderators-edit-messages": {
+                                        "type": "boolean",
+                                        "description": "Whether moderators can edit chat messages of other participants"
                                     }
                                 }
                             },
@@ -723,6 +748,14 @@
                         "type": "string",
                         "description": "Set when a thread is created with this message. If missing, no thread creation is associated with this message"
                     },
+                    "actorRole": {
+                        "type": "string",
+                        "enum": [
+                            "owner",
+                            "moderator"
+                        ],
+                        "description": "Role of the author at the time of posting. If missing, the author was a regular participant, the conversation has no ranks or the message predates it"
+                    },
                     "replyToMessageId": {
                         "type": "integer",
                         "format": "int64",
@@ -985,7 +1018,9 @@
                     "lastPinnedId",
                     "hiddenPinnedId",
                     "hasScheduledMessages",
-                    "attributes"
+                    "attributes",
+                    "muteUntil",
+                    "guestUploads"
                 ],
                 "properties": {
                     "actorId": {
@@ -1150,6 +1185,10 @@
                         "format": "int64",
                         "description": "Timestamp when the lobby will be automatically disabled (only available with `webinary-lobby` capability)"
                     },
+                    "matrixServer": {
+                        "type": "string",
+                        "description": "Server name of the Matrix room (only available for conversations synced with a Matrix room)"
+                    },
                     "mentionPermissions": {
                         "type": "integer",
                         "format": "int64",
@@ -1306,6 +1345,15 @@
                         "type": "integer",
                         "format": "int64",
                         "description": "Bit-flag of enabled attributes of this conversation (only available with capability: `conversation-attributes`). See [attributes list](https://nextcloud-talk.readthedocs.io/en/latest/constants/#conversation-attributes) for details"
+                    },
+                    "muteUntil": {
+                        "type": "integer",
+                        "format": "int64",
+                        "description": "Required capability: `mute-conversations`. Timestamp until the conversation is muted, i.e. not receiving chat notifications"
+                    },
+                    "guestUploads": {
+                        "type": "boolean",
+                        "description": "Required capability: `config => attachments => guest-uploads`. Whether participants without storage can upload files into the storage of a moderator"
                     }
                 }
             },

@@ -10,6 +10,7 @@ namespace OCA\Talk;
 
 use OCP\IRequest;
 use OCP\ISession;
+use SensitiveParameter;
 
 class TalkSession {
 	public const HEADER_TAB_ID = 'x-nextcloud-talk-session-tab-id';
@@ -42,7 +43,7 @@ class TalkSession {
 		return $this->getValue('spreed-session', $token);
 	}
 
-	public function setSessionForRoom(string $token, string $sessionId): void {
+	public function setSessionForRoom(string $token, #[SensitiveParameter] string $sessionId): void {
 		$this->setValue('spreed-session', $token, $sessionId);
 	}
 
@@ -78,7 +79,7 @@ class TalkSession {
 		return $this->getValue('spreed-file-share-token', $roomToken);
 	}
 
-	public function setFileShareTokenForRoom(string $roomToken, string $shareToken): void {
+	public function setFileShareTokenForRoom(string $roomToken, #[SensitiveParameter] string $shareToken): void {
 		$this->setValue('spreed-file-share-token', $roomToken, $shareToken);
 	}
 
@@ -90,7 +91,7 @@ class TalkSession {
 		return $this->getValue('spreed-password', $token, false);
 	}
 
-	public function setPasswordForRoom(string $token, string $password): void {
+	public function setPasswordForRoom(string $token, #[SensitiveParameter] string $password): void {
 		$this->setValue('spreed-password', $token, $password, false);
 	}
 

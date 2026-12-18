@@ -38,12 +38,31 @@ export function isChannelConversation(conversation: Conversation | undefined): b
 }
 
 /**
+ * Check if participants without storage can upload files in the conversation
+ *
+ * @param conversation conversation object
+ */
+export function allowsGuestUploads(conversation: Conversation | undefined): boolean {
+	return Boolean(conversation?.guestUploads)
+}
+
+/**
  * Check if the conversation is synced with a Matrix room
  *
  * @param conversation conversation object
  */
 export function isMatrixConversation(conversation: Conversation | undefined): boolean {
 	return conversation?.objectType === CONVERSATION.OBJECT_TYPE.MATRIX
+}
+
+/**
+ * Short form of a federated conversation's remote server: `https://` and the path are stripped,
+ * `http://` is kept to point out the insecure connection
+ *
+ * @param remoteServer remote server URL
+ */
+export function getRemoteServerLabel(remoteServer: string): string {
+	return remoteServer.replace(/^https:\/\//, '').replace(/^(http:\/\/)?([^/]*).*$/, '$1$2')
 }
 
 /**
@@ -75,6 +94,15 @@ export function hasUnreadMentions(conversation: Conversation): boolean {
 		|| conversation.unreadMentionDirect
 		|| (conversation.unreadMessages > 0
 			&& (conversation.type === CONVERSATION.TYPE.ONE_TO_ONE || conversation.type === CONVERSATION.TYPE.ONE_TO_ONE_FORMER))
+}
+
+/**
+ * check if the conversation has unread mentions, or unread messages in an important conversation
+ *
+ * @param conversation conversation object
+ */
+export function hasUnreadMentionsOrImportant(conversation: Conversation): boolean {
+	return hasUnreadMentions(conversation) || (conversation.isImportant && hasUnreadMessages(conversation))
 }
 
 /**
@@ -192,7 +220,7 @@ export function filterConversation(conversation: Conversation, filters: Filter[]
 		return shouldIncludeEvents(conversation)
 	}
 	return (!filters.includes('unread') || hasUnreadMessages(conversation))
-		&& (!filters.includes('mentions') || hasUnreadMentions(conversation))
+		&& (!filters.includes('mentions') || hasUnreadMentionsOrImportant(conversation))
 		&& (!filters.includes('events') || isEvent(conversation))
 }
 
@@ -229,6 +257,8 @@ export function getFallbackIconClass(conversation: Conversation, forceFallback: 
 			return 'icon-phone'
 		} else if (conversation.objectType === CONVERSATION.OBJECT_TYPE.EVENT) {
 			return 'icon-event'
+		} else if (isMatrixConversation(conversation)) {
+			return 'icon-matrix'
 		} else if (conversation.objectType === CONVERSATION.OBJECT_TYPE.CIRCLES) {
 			return 'icon-team'
 		} else if (conversation.attributes & CONVERSATION.ATTRIBUTE.VOICE_ROOM) {

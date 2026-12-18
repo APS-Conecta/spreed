@@ -37,22 +37,23 @@ module.exports = defineConfig((env) => {
 	return {
 		target: 'web',
 		mode,
-		devtool: isDev ? 'cheap-source-map' : 'source-map',
+		devtool: isDev ? 'cheap-source-map' : 'nosources-source-map',
 
 		entry: {
 			'admin-settings': path.join(__dirname, 'src', 'mainAdminSettings.js'),
-			collections: path.join(__dirname, 'src', 'collections.js'),
+			collections: path.join(__dirname, 'src', 'integrations', 'collections', 'collections.js'),
 			main: path.join(__dirname, 'src', 'main.js'),
 			recording: path.join(__dirname, 'src', 'mainRecording.js'),
-			'files-sidebar': path.join(__dirname, 'src', 'mainFilesSidebarLoader.js'),
-			'public-share-auth-form': path.join(__dirname, 'src', 'publicShareAuthForm.ts'),
-			'public-share-auth-sidebar': path.join(__dirname, 'src', 'mainPublicShareAuthSidebar.js'),
-			'public-share-sidebar': path.join(__dirname, 'src', 'mainPublicShareSidebar.js'),
-			'floating-call': path.join(__dirname, 'src', 'mainFloatingCallTrigger.ts'),
-			flow: path.join(__dirname, 'src', 'flow.js'),
-			deck: path.join(__dirname, 'src', 'deck.js'),
-			maps: path.join(__dirname, 'src', 'maps.js'),
-			search: path.join(__dirname, 'src', 'search.js'),
+			'files-sidebar': path.join(__dirname, 'src', 'integrations', 'filesSidebar', 'mainFilesSidebarLoader.js'),
+			'public-share-auth-form': path.join(__dirname, 'src', 'integrations', 'publicShareAuth', 'publicShareAuthForm.ts'),
+			'public-share-auth-sidebar': path.join(__dirname, 'src', 'integrations', 'publicShareAuth', 'mainPublicShareAuthSidebar.js'),
+			'public-share-sidebar': path.join(__dirname, 'src', 'integrations', 'publicShare', 'mainPublicShareSidebar.js'),
+			'floating-call': path.join(__dirname, 'src', 'integrations', 'floatingCall', 'mainFloatingCallTrigger.ts'),
+			flow: path.join(__dirname, 'src', 'integrations', 'flow', 'flow.js'),
+			deck: path.join(__dirname, 'src', 'integrations', 'deck', 'deck.js'),
+			maps: path.join(__dirname, 'src', 'integrations', 'maps', 'maps.js'),
+			search: path.join(__dirname, 'src', 'integrations', 'search', 'search.js'),
+			reference: path.join(__dirname, 'src', 'integrations', 'reference', 'reference.ts'),
 			icons: path.join(__dirname, 'src', 'icons.css'),
 		},
 
@@ -259,12 +260,11 @@ module.exports = defineConfig((env) => {
 		cache: true,
 
 		ignoreWarnings: [
-			// @mediapipe/tasks-vision starting 0.10.35 has `import(s.toString())` in the source which cannot be resolved
-			// It is safe to ignore
-			// This is neither used nor exported in the package
+			// @mediapipe/tasks-vision has `import(t.toString())` in its wasm loader, which cannot be resolved
+			// It is safe to ignore: Talk loads mediapipe on the main thread, where a <script> tag is used instead
 			{
 				module: /@mediapipe\/tasks-vision/,
-				message: /Critical dependency: the request of a dependency is an expression/,
+				message: /Dynamic module path/,
 			},
 		],
 	}

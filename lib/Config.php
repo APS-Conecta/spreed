@@ -25,9 +25,11 @@ use OCP\IGroupManager;
 use OCP\IURLGenerator;
 use OCP\IUser;
 use OCP\IUserManager;
+use OCP\PreConditionNotMetException;
 use OCP\Security\ISecureRandom;
+use SensitiveParameter;
 
-class Config {
+class Config implements IAppConfig {
 	public const ALLOWED_BACKEND_TIMEOFFSET = 45;
 	public const SIGNALING_INTERNAL = 'internal';
 	public const SIGNALING_EXTERNAL = 'external';
@@ -40,16 +42,29 @@ class Config {
 	public const SIGNALING_TICKET_V2 = 2;
 
 	public const string RETENTION_CLASSIFIED_ROOMS = 'retention_classified_rooms';
+	public const string RETENTION_EVENT_ROOMS = 'retention_event_rooms';
+	public const string RETENTION_PHONE_ROOMS = 'retention_phone_rooms';
+	public const string RETENTION_INSTANT_MEETINGS = 'retention_instant_meetings';
 	public const string STUN_SERVERS = 'stun_servers';
 	public const string TURN_SERVERS = 'turn_servers';
 	public const string DEFAULT_STUN_SERVER = 'stun.nextcloud.com:443';
 	public const string ALLOWED_GROUPS_TALK = 'allowed_groups';
 	public const string ALLOWED_GROUPS_SIP = 'sip_bridge_groups';
 	public const string ALLOWED_GROUPS_CONVERSATIONS = 'start_conversations';
+	public const string ALLOWED_GROUPS_FEDERATION = 'federation_allowed_groups';
+	public const string FEDERATION_ENABLED = 'federation_enabled';
+	public const string FEDERATION_INCOMING_ENABLED = 'federation_incoming_enabled';
+	public const string FEDERATION_OUTGOING_ENABLED = 'federation_outgoing_enabled';
+	public const string FEDERATION_ONLY_TRUSTED_SERVERS = 'federation_only_trusted_servers';
+	public const string ALLOWED_START_CALLS = 'start_calls';
+	public const string ALLOWED_START_CALLS_GROUPS = 'start_calls_groups';
 	public const string BREAKOUT_ROOMS_ENABLED = 'breakout_rooms';
+	public const string DEFAULT_ATTACHMENTS_ALLOW_EDIT = 'default_attachments_allow_edit';
+	public const string DEFAULT_ATTACHMENTS_ORIGINAL_QUALITY = 'default_attachments_original_quality';
 	public const string CONVERSATION_SUBFOLDERS = 'conversation_subfolders';
 	public const string CONVERSATIONS_FILES = 'conversations_files';
 	public const string CONVERSATIONS_FILES_PUBLIC_SHARES = 'conversations_files_public_shares';
+	public const string DEFAULT_GROUP_NOTIFICATION = 'default_group_notification';
 	public const string DEFAULT_ROOM_PERMISSIONS = 'default_permissions';
 	public const string DEFAULT_ATTACHMENT_FOLDER = 'default_attachment_folder';
 	public const string GRID_VIDEOS_LIMIT = 'grid_videos_limit';
@@ -58,7 +73,7 @@ class Config {
 	public const string GROUP_CHATS_FORCE_PASSWORDS_ENABLED = 'force_passwords';
 	public const string EXTERNAL_CALL_SERVICE = 'external_call_service';
 	public const string EXTERNAL_CALL_SERVICE_FRAME_ORIGINS = 'external_call_service_frame_origins';
-	public const string EXTERNAL_CALL_SERVICE_SHARED_SECRET = 'external_call_service_shared_secret';
+	public const string EXTERNAL_CALL_SERVICE_PUBLIC_KEY = 'external_call_service_public_key';
 	public const string EXTERNAL_CALL_SERVICE_AUTH_USER = 'external_call_service_auth_user';
 	public const string EXTERNAL_CALL_SERVICE_AUTH_PASSWORD = 'external_call_service_auth_password';
 	public const string EXTERNAL_CALL_SERVICE_IFRAME_FIELD = 'external_call_service_iframe_field';
@@ -76,9 +91,10 @@ class Config {
 	public const string RECORDING_SERVERS = 'recording_servers';
 	public const string FORCE_PASSWORDS = 'force_passwords';
 	public const string BACKGROUNDS_BRANDED_FOR_GUESTS = 'backgrounds_branded_for_guests';
-	public const string BACKGROUNDS_DEFAULT_FOR_USERS = 'backgrounds_default_for_useres';
+	public const string BACKGROUNDS_DEFAULT_FOR_USERS = 'backgrounds_default_for_users';
 	public const string BACKGROUNDS_UPLOAD_USERS = 'backgrounds_upload_users';
 	public const string CREATE_SAMPLES = 'create_samples';
+	public const string SAMPLES_DIRECTORY = 'samples_directory';
 	public const string MATTERBRIDGE_ENABLED = 'enable_matterbridge';
 	public const string MATRIX_ENABLED = 'matrix_enabled';
 	public const string MATRIX_ALLOWED_GROUPS = 'matrix_allowed_groups';
@@ -87,24 +103,41 @@ class Config {
 	public const string CERTIFICATE_EXPIRATION_DAYS = 'certificate_expiration_days';
 	public const string TOKEN_ENTROPY = 'token_entropy';
 	public const string SUMMARY_THRESHOLD = 'summary_threshold';
-	public const string ALLOWED_START_CALLS = 'start_calls';
-	public const string SAMPLES_DIRECTORY = 'samples_directory';
-	public const string RETENTION_EVENT_ROOMS = 'retention_event_rooms';
-	public const string RETENTION_PHONE_ROOMS = 'retention_phone_rooms';
-	public const string RETENTION_INSTANT_MEETINGS = 'retention_instant_meetings';
+	public const string MOBILE_PRELOAD_CHAT = 'mobile_preload_chat';
+	public const string MODERATORS_EDIT_MESSAGES = 'moderators_edit_messages';
+	public const string AI_UNREAD_SUMMARY_BATCH_SIZE = 'ai_unread_summary_batch_size';
 	public const string MAX_CALL_DURATION = 'max_call_duration';
+	public const string MINIMUM_SUPPORTED_ANDROID_VERSION = 'minimum_supported_android_version';
+	public const string MINIMUM_SUPPORTED_DESKTOP_VERSION = 'minimum_supported_desktop_version';
+	public const string MINIMUM_SUPPORTED_IOS_VERSION = 'minimum_supported_ios_version';
 	public const string FEATURE_HINTS_HIDDEN = 'feature_hints_hidden';
 	public const string MATTERBRIDGE_BINARY = 'matterbridge_binary';
 	public const string MATTERBRIDGE_BOT_PASSWORD = 'bridge_bot_password';
-	public const string DEFAULT_GROUP_NOTIFICATION = 'default_group_notification';
 	public const string CHAT_STYLE = 'chat_style';
-	public const string CONVERSATIONS_LIST_STYLE = 'conversations_list_style';
+	// The user config falls back to the app config, so they need to use the same name
+	public const string CONVERSATIONS_LIST_STYLE = UserPreference::CONVERSATIONS_LIST_STYLE;
 	public const string HIDE_SIGNALING_WARNING = 'hide_signaling_warning';
 	public const string CHANGELOG = 'changelog';
 	public const string SESSION_PING_LIMIT = 'session_ping_limit';
-	public const string HOSTED_SIGNALING_SERVER_ACCOUNT = 'hosted_signaling_server_account';
+	public const string PROJECT_ACCESS_INVALIDATED = 'project_access_invalidated';
+	public const string EXPENSIVE_REPAIR_PERFORMED = 'expensive_repair_performed';
+	public const string SIGNALING_TICKET_SECRET = 'signaling_ticket_secret';
+	public const string SIGNALING_TOKEN_ALG = 'signaling_token_alg';
+	public const string SIGNALING_TOKEN_PRIVKEY = 'signaling_token_privkey';
+	public const string SIGNALING_TOKEN_PUBKEY = 'signaling_token_pubkey';
 	public const string HOSTED_SIGNALING_SERVER_NONCE = 'hosted_signaling_server_nonce';
 	public const string HOSTED_SIGNALING_SERVER_ACCOUNT_ID = 'hosted_signaling_server_account_id';
+	public const string HOSTED_SIGNALING_SERVER_ACCOUNT = 'hosted_signaling_server_account';
+	public const string SIGNALING_SERVERS = 'signaling_servers';
+	public const string SIGNALING_SERVERS_SECRET = 'signaling_servers_secret';
+	public const string SIP_BRIDGE_DIALIN_INFO = 'sip_bridge_dialin_info';
+	public const string SIP_BRIDGE_DIALOUT_ANONYMOUS = 'sip_bridge_dialout_anonymous';
+	public const string SIP_BRIDGE_DIALOUT_NUMBER = 'sip_bridge_dialout_number';
+	public const string SIP_BRIDGE_DIALOUT_PREFIX = 'sip_bridge_dialout_prefix';
+	public const string SIP_BRIDGE_SHARED_SECRET = 'sip_bridge_shared_secret';
+	public const string SIP_BRIDGE_DIALOUT = 'sip_bridge_dialout';
+	public const string SIP_DIALIN_DEFAULT = 'sip_dialin_default';
+	public const string LIVE_TRANSCRIPTION_APP_ID = 'live_transcription_app_id';
 
 	/**
 	 * 1. Call recording, …
@@ -146,10 +179,11 @@ class Config {
 	 * @return Participant::PRIVACY_*
 	 */
 	public function getUserReadPrivacy(string $userId): int {
-		return match ((int)$this->config->getUserValue(
+		return match ($this->userConfig->getValueInt(
 			$userId,
-			'spreed', UserPreference::READ_STATUS_PRIVACY,
-			(string)Participant::PRIVACY_PUBLIC)) {
+			Application::APP_ID,
+			UserPreference::READ_STATUS_PRIVACY,
+			Participant::PRIVACY_PUBLIC)) {
 			Participant::PRIVACY_PUBLIC => Participant::PRIVACY_PUBLIC,
 			default => Participant::PRIVACY_PRIVATE,
 		};
@@ -159,10 +193,11 @@ class Config {
 	 * @return Participant::PRIVACY_*
 	 */
 	public function getUserTypingPrivacy(string $userId): int {
-		return match ((int)$this->config->getUserValue(
+		return match ($this->userConfig->getValueInt(
 			$userId,
-			'spreed', UserPreference::TYPING_PRIVACY,
-			(string)Participant::PRIVACY_PUBLIC)) {
+			Application::APP_ID,
+			UserPreference::TYPING_PRIVACY,
+			Participant::PRIVACY_PUBLIC)) {
 			Participant::PRIVACY_PUBLIC => Participant::PRIVACY_PUBLIC,
 			default => Participant::PRIVACY_PRIVATE,
 		};
@@ -176,8 +211,8 @@ class Config {
 	}
 
 	public function isSIPConfigured(): bool {
-		return $this->getSIPSharedSecret() !== ''
-			&& $this->getDialInInfo() !== '';
+		return $this->appConfig->getAppValueString(self::SIP_BRIDGE_SHARED_SECRET) !== ''
+			&& $this->appConfig->getAppValueString(self::SIP_BRIDGE_DIALIN_INFO) !== '';
 	}
 
 	/**
@@ -185,11 +220,11 @@ class Config {
 	 */
 	public function isFederationEnabled(): bool {
 		// TODO: Set to default true once implementation is complete
-		return $this->config->getAppValue('spreed', 'federation_enabled', 'no') === 'yes';
+		return $this->appConfig->getAppValueBool(self::FEDERATION_ENABLED);
 	}
 
 	public function isFederationEnabledForUserId(IUser $user): bool {
-		$allowedGroups = $this->appConfig->getAppValueArray('federation_allowed_groups', lazy: true);
+		$allowedGroups = $this->appConfig->getAppValueArray(self::ALLOWED_GROUPS_FEDERATION);
 		if (empty($allowedGroups)) {
 			return true;
 		}
@@ -203,15 +238,7 @@ class Config {
 	}
 
 	public function isConversationSubfoldersEnabled(): bool {
-		return $this->appConfig->getAppValueBool(self::CONVERSATION_SUBFOLDERS, true);
-	}
-
-	public function getDialInInfo(): string {
-		return $this->config->getAppValue('spreed', 'sip_bridge_dialin_info');
-	}
-
-	public function getSIPSharedSecret(): string {
-		return $this->config->getAppValue('spreed', 'sip_bridge_shared_secret');
+		return $this->appConfig->getAppValueBool(self::CONVERSATION_SUBFOLDERS);
 	}
 
 	public function canUserEnableSIP(IUser $user): bool {
@@ -221,7 +248,7 @@ class Config {
 
 		$this->canEnableSIP[$user->getUID()] = false;
 
-		$allowedGroups = $this->getSIPGroups();
+		$allowedGroups = $this->appConfig->getAppValueArray(self::ALLOWED_GROUPS_SIP);
 		if (empty($allowedGroups)) {
 			$this->canEnableSIP[$user->getUID()] = true;
 		} else {
@@ -233,15 +260,11 @@ class Config {
 	}
 
 	public function canUserDialOutSIP(IUser $user): bool {
-		if (!$this->isSIPDialOutEnabled()) {
+		if (!$this->appConfig->getAppValueBool(self::SIP_BRIDGE_DIALOUT)) {
 			return false;
 		}
 
 		return $this->canUserEnableSIP($user);
-	}
-
-	public function isSIPDialOutEnabled(): bool {
-		return $this->config->getAppValue('spreed', 'sip_dialout', 'no') !== 'no';
 	}
 
 	public function getRecordingServers(): array {
@@ -298,20 +321,23 @@ class Config {
 	}
 
 	public function getRecordingFolder(string $userId): string {
-		return $this->config->getUserValue(
+		return $this->userConfig->getValueString(
 			$userId,
-			'spreed',
+			Application::APP_ID,
 			UserPreference::RECORDING_FOLDER,
-			$this->getAttachmentFolder($userId) . '/Recording'
+			$this->getAttachmentFolder($userId) . '/Recording',
 		);
 	}
 
 	public function getLiveTranscriptionTargetLanguageId(?string $userId = null): string {
-		return $this->config->getUserValue(
+		if ($userId === null) {
+			return '';
+		}
+		return $this->userConfig->getvalueString(
 			$userId,
-			'spreed',
+			Application::APP_ID,
 			UserPreference::LIVE_TRANSCRIPTION_TARGET_LANGUAGE_ID,
-			''
+			'',
 		);
 	}
 
@@ -381,7 +407,7 @@ class Config {
 
 	public function getAttachmentFolder(string $userId): string {
 		$defaultAttachmentFolder = $this->appConfig->getAppValueString(self::DEFAULT_ATTACHMENT_FOLDER);
-		return $this->config->getUserValue($userId, 'spreed', UserPreference::ATTACHMENT_FOLDER, $defaultAttachmentFolder);
+		return $this->userConfig->getValueString($userId, Application::APP_ID, UserPreference::ATTACHMENT_FOLDER, $defaultAttachmentFolder);
 	}
 
 	/**
@@ -460,14 +486,6 @@ class Config {
 	public function getAllServerUrlsForCSP(): array {
 		$urls = [];
 
-		foreach ($this->getStunServers() as $server) {
-			$urls[] = $server;
-		}
-
-		foreach ($this->getTurnServers() as $server) {
-			$urls[] = $server['server'];
-		}
-
 		foreach ($this->getSignalingServers() as $server) {
 			$urls[] = $this->getWebSocketDomainForSignalingServer($server['server']);
 		}
@@ -514,13 +532,13 @@ class Config {
 	 * @return string[]
 	 */
 	public function getStunServers(): array {
-		$servers = $this->appConfig->getAppValueArray(Config::STUN_SERVERS);
+		$servers = $this->appConfig->getAppValueArray(self::STUN_SERVERS);
 		if (empty($servers)) {
-			$servers = [Config::DEFAULT_STUN_SERVER];
+			$servers = [self::DEFAULT_STUN_SERVER];
 		}
 
 		if (!$this->config->getSystemValueBool('has_internet_connection', true)) {
-			$servers = array_filter($servers, static fn ($server) => $server !== Config::DEFAULT_STUN_SERVER);
+			$servers = array_filter($servers, static fn ($server) => $server !== self::DEFAULT_STUN_SERVER);
 		}
 
 		return $servers;
@@ -614,20 +632,8 @@ class Config {
 		return $this->appConfig->getAppValueArray(self::EXTERNAL_CALL_SERVICE_FRAME_ORIGINS);
 	}
 
-	/**
-	 * Minimum length of the external call service shared secret. Shorter
-	 * secrets are not considered configured to improve security.
-	 */
-	protected const EXTERNAL_CALL_SERVICE_SECRET_MIN_LENGTH = 64;
-
-	public function getExternalCallServiceSharedSecret(): string {
-		$secret = $this->appConfig->getAppValueString(self::EXTERNAL_CALL_SERVICE_SHARED_SECRET);
-
-		if ($secret !== '' && strlen($secret) < self::EXTERNAL_CALL_SERVICE_SECRET_MIN_LENGTH) {
-			throw new \InvalidArgumentException('Invalid external call service secret length');
-		}
-
-		return $secret;
+	public function getExternalCallServicePublicKey(): string {
+		return $this->appConfig->getAppValueString(self::EXTERNAL_CALL_SERVICE_PUBLIC_KEY);
 	}
 
 	public function getExternalCallServiceAuthUser(): string {
@@ -643,13 +649,12 @@ class Config {
 	}
 
 	/**
-	 * Whether the external call service is configured to authenticate requests
-	 * via the `x-nextcloud-talk-external-service` header. Requires the service
-	 * URL to be set and the shared secret to have a minimum length.
+	 * Whether the external call service is configured: the service URL and
+	 * the public key to verify its requests are set.
 	 */
 	public function isExternalCallServiceConfigured(): bool {
 		return $this->getExternalCallService() !== null
-			&& $this->getExternalCallServiceSharedSecret() !== '';
+			&& $this->getExternalCallServicePublicKey() !== '';
 	}
 
 	/**
@@ -671,31 +676,29 @@ class Config {
 	 * @return array
 	 */
 	public function getSignalingServers(): array {
-		$config = $this->config->getAppValue('spreed', 'signaling_servers');
-		$signaling = json_decode($config, true);
-		if (!is_array($signaling) || !isset($signaling['servers'])) {
+		$config = $this->appConfig->getAppValueArray(self::SIGNALING_SERVERS);
+
+		if (!array_key_exists('servers', $config)) {
 			return [];
 		}
 
-		return $signaling['servers'];
+		return $config['servers'];
 	}
 
 	/**
 	 * @return string
 	 */
 	public function getSignalingSecret(): string {
-		$config = $this->config->getAppValue('spreed', 'signaling_servers');
-		$signaling = json_decode($config, true);
-
-		if (!is_array($signaling)) {
-			return '';
+		$secret = $this->appConfig->getAppValueString(self::SIGNALING_SERVERS_SECRET);
+		if (!empty($secret)) {
+			return $secret;
 		}
-
-		return $signaling['secret'];
+		$config = $this->appConfig->getAppValueArray(self::SIGNALING_SERVERS);
+		return $config['secret'] ?? '';
 	}
 
 	public function getHideSignalingWarning(): bool {
-		return $this->appConfig->getAppValueBool(Config::HIDE_SIGNALING_WARNING);
+		return $this->appConfig->getAppValueBool(self::HIDE_SIGNALING_WARNING);
 	}
 
 	/**
@@ -716,18 +719,18 @@ class Config {
 	 */
 	private function getSignalingTicketV1(?string $userId): string {
 		if (empty($userId)) {
-			$secret = $this->config->getAppValue('spreed', 'signaling_ticket_secret');
+			$secret = $this->appConfig->getAppValueString(self::SIGNALING_TICKET_SECRET);
 		} else {
-			$secret = $this->config->getUserValue($userId, 'spreed', 'signaling_ticket_secret');
+			$secret = $this->userConfig->getValueString($userId, Application::APP_ID, self::SIGNALING_TICKET_SECRET);
 		}
 		if (empty($secret)) {
 			// Create secret lazily on first access.
 			// TODO(fancycode): Is there a possibility for a race condition?
 			$secret = $this->secureRandom->generate(255);
 			if (empty($userId)) {
-				$this->config->setAppValue('spreed', 'signaling_ticket_secret', $secret);
+				$this->appConfig->setAppValueString(self::SIGNALING_TICKET_SECRET, $secret);
 			} else {
-				$this->config->setUserValue($userId, 'spreed', 'signaling_ticket_secret', $secret);
+				$this->userConfig->setValueString($userId, Application::APP_ID, self::SIGNALING_TICKET_SECRET, $secret);
 			}
 		}
 
@@ -741,8 +744,9 @@ class Config {
 	}
 
 	private function ensureSignalingTokenKeys(string $alg): void {
-		$secret = $this->config->getAppValue('spreed', 'signaling_token_privkey_' . strtolower($alg));
-		if ($secret) {
+		$secret = $this->appConfig->getAppValueString(self::SIGNALING_TOKEN_PRIVKEY);
+		$currentAlg = $this->appConfig->getAppValueString(self::SIGNALING_TOKEN_ALG);
+		if ($secret && $alg === $currentAlg) {
 			return;
 		}
 
@@ -775,12 +779,16 @@ class Config {
 			throw new \Exception('Unsupported algorithm ' . $alg);
 		}
 
-		$this->config->setAppValue('spreed', 'signaling_token_privkey_' . strtolower($alg), $secret);
-		$this->config->setAppValue('spreed', 'signaling_token_pubkey_' . strtolower($alg), $public);
+		if ($alg !== $currentAlg) {
+			$this->appConfig->setAppValueString(self::SIGNALING_TOKEN_ALG, $alg);
+		}
+
+		$this->appConfig->setAppValueString(self::SIGNALING_TOKEN_PRIVKEY, $secret);
+		$this->appConfig->setAppValueString(self::SIGNALING_TOKEN_PUBKEY, $public);
 	}
 
 	public function getSignalingTokenAlgorithm(): string {
-		return $this->config->getAppValue('spreed', 'signaling_token_alg', 'ES256');
+		return $this->appConfig->getAppValueString(self::SIGNALING_TOKEN_ALG);
 	}
 
 	public function getSignalingTokenPrivateKey(?string $alg = null): string {
@@ -789,7 +797,7 @@ class Config {
 		}
 		$this->ensureSignalingTokenKeys($alg);
 
-		return $this->config->getAppValue('spreed', 'signaling_token_privkey_' . strtolower($alg));
+		return $this->appConfig->getAppValueString(self::SIGNALING_TOKEN_PRIVKEY);
 	}
 
 	public function getSignalingTokenPublicKey(?string $alg = null): string {
@@ -798,10 +806,10 @@ class Config {
 		}
 		$this->ensureSignalingTokenKeys($alg);
 
-		return $this->config->getAppValue('spreed', 'signaling_token_pubkey_' . strtolower($alg));
+		return $this->appConfig->getAppValueString(self::SIGNALING_TOKEN_PUBKEY);
 	}
 
-	public function deriveSignalingTokenPublicKey(string $privateKey, string $alg): string {
+	public function deriveSignalingTokenPublicKey(#[SensitiveParameter] string $privateKey, string $alg): string {
 		// Clear any existing (unrelated) OpenSSL errors
 		while (openssl_error_string() !== false);
 
@@ -893,11 +901,11 @@ class Config {
 	 * @param string $ticket
 	 * @return bool
 	 */
-	public function validateSignalingTicket(?string $userId, string $ticket): bool {
+	public function validateSignalingTicket(?string $userId, #[SensitiveParameter] string $ticket): bool {
 		if (empty($userId)) {
-			$secret = $this->config->getAppValue('spreed', 'signaling_ticket_secret');
+			$secret = $this->appConfig->getAppValueString(self::SIGNALING_TICKET_SECRET);
 		} else {
-			$secret = $this->config->getUserValue($userId, 'spreed', 'signaling_ticket_secret');
+			$secret = $this->userConfig->getValueString($userId, Application::APP_ID, self::SIGNALING_TICKET_SECRET);
 		}
 		if (empty($secret)) {
 			return false;
@@ -913,6 +921,22 @@ class Config {
 		$data = substr($ticket, 0, $lastColon);
 		$hash = hash_hmac('sha256', $data, $secret);
 		return hash_equals($hash, substr($ticket, $lastColon + 1));
+	}
+
+	public function getFederationSignalingAuthTicket(string $hostSignalingServer, string $hostNextcloudServer): string {
+		$timestamp = $this->timeFactory->getTime();
+		$data = [
+			'iss' => $this->urlGenerator->getAbsoluteURL(''),
+			'iat' => $timestamp,
+			'exp' => $timestamp + 60,  // Valid for 1 minute.
+			'sub' => $hostSignalingServer,
+			'nc' => $hostNextcloudServer,
+		];
+
+		$alg = $this->getSignalingTokenAlgorithm();
+		$secret = $this->getSignalingTokenPrivateKey($alg);
+		$token = JWT::encode($data, $secret, $alg);
+		return $token;
 	}
 
 	public function getGridVideosLimit(): int {
@@ -931,10 +955,7 @@ class Config {
 	 */
 	public function getCallsStartWithoutMedia(?string $userId): bool {
 		if ($userId !== null) {
-			$userSetting = $this->config->getUserValue($userId, 'spreed', UserPreference::CALLS_START_WITHOUT_MEDIA);
-			if ($userSetting === 'yes' || $userSetting === 'no') {
-				return $userSetting === 'yes';
-			}
+			return $this->userConfig->getValueBool($userId, Application::APP_ID, UserPreference::CALLS_START_WITHOUT_MEDIA);
 		}
 
 		return $this->appConfig->getAppValueBool(self::CALLS_START_WITHOUT_MEDIA);
@@ -948,8 +969,7 @@ class Config {
 	 */
 	public function getBlurVirtualBackground(?string $userId): bool {
 		if ($userId !== null) {
-			$userSetting = $this->config->getUserValue($userId, 'spreed', UserPreference::BLUR_VIRTUAL_BACKGROUND);
-			return $userSetting === 'yes';
+			return $this->userConfig->getValueBool($userId, Application::APP_ID, UserPreference::BLUR_VIRTUAL_BACKGROUND);
 		}
 		return false;
 	}
@@ -958,27 +978,27 @@ class Config {
 	 * User setting falling back to admin defined app config
 	 *
 	 * @param ?string $userId
-	 * @return UserPreference::CONVERSATION_LIST_STYLE_*
+	 * @return UserPreference::CONVERSATIONS_LIST_STYLE_*
 	 */
 	public function getConversationsListStyle(?string $userId): string {
 		if ($userId !== null) {
-			$userSetting = $this->config->getUserValue(
+			$userSetting = $this->userConfig->getValueString(
 				$userId,
-				'spreed',
+				Application::APP_ID,
 				UserPreference::CONVERSATIONS_LIST_STYLE,
 			);
 
-			if (in_array($userSetting, [UserPreference::CONVERSATION_LIST_STYLE_TWO_LINES, UserPreference::CONVERSATION_LIST_STYLE_COMPACT], true)) {
+			if (in_array($userSetting, [UserPreference::CONVERSATIONS_LIST_STYLE_TWO_LINES, UserPreference::CONVERSATIONS_LIST_STYLE_COMPACT], true)) {
 				return $userSetting;
 			}
 		}
 
-		$appSetting = $this->appConfig->getAppValueString(UserPreference::CONVERSATIONS_LIST_STYLE);
-		if (in_array($appSetting, [UserPreference::CONVERSATION_LIST_STYLE_TWO_LINES, UserPreference::CONVERSATION_LIST_STYLE_COMPACT], true)) {
+		$appSetting = $this->appConfig->getAppValueString(self::CONVERSATIONS_LIST_STYLE);
+		if (in_array($appSetting, [UserPreference::CONVERSATIONS_LIST_STYLE_TWO_LINES, UserPreference::CONVERSATIONS_LIST_STYLE_COMPACT], true)) {
 			return $appSetting;
 		}
 
-		return UserPreference::CONVERSATION_LIST_STYLE_TWO_LINES;
+		return UserPreference::CONVERSATIONS_LIST_STYLE_TWO_LINES;
 	}
 
 	/**
@@ -989,9 +1009,9 @@ class Config {
 	 */
 	public function getChatStyle(?string $userId): string {
 		if ($userId !== null) {
-			$userSetting = $this->config->getUserValue(
+			$userSetting = $this->userConfig->getValueString(
 				$userId,
-				'spreed',
+				Application::APP_ID,
 				UserPreference::CHAT_STYLE,
 			);
 
@@ -1000,7 +1020,7 @@ class Config {
 			}
 		}
 
-		$appSetting = $this->appConfig->getAppValueString(UserPreference::CHAT_STYLE);
+		$appSetting = $this->appConfig->getAppValueString(self::CHAT_STYLE);
 		if (in_array($appSetting, [UserPreference::CHAT_STYLE_SPLIT, UserPreference::CHAT_STYLE_UNIFIED], true)) {
 			return $appSetting;
 		}
@@ -1016,9 +1036,9 @@ class Config {
 	 */
 	public function getConversationsSortOrder(?string $userId): string {
 		if ($userId !== null) {
-			$userSetting = $this->config->getUserValue(
+			$userSetting = $this->userConfig->getValueString(
 				$userId,
-				'spreed',
+				Application::APP_ID,
 				UserPreference::CONVERSATIONS_SORT_ORDER,
 			);
 
@@ -1038,9 +1058,9 @@ class Config {
 	 */
 	public function getConversationsGroupMode(?string $userId): string {
 		if ($userId !== null) {
-			$userSetting = $this->config->getUserValue(
+			$userSetting = $this->userConfig->getValueString(
 				$userId,
-				'spreed',
+				Application::APP_ID,
 				UserPreference::CONVERSATIONS_GROUP_MODE,
 			);
 
@@ -1064,9 +1084,9 @@ class Config {
 	 */
 	public function getConversationsUnarchive(?string $userId): string {
 		if ($userId !== null) {
-			$userSetting = $this->config->getUserValue(
+			$userSetting = $this->userConfig->getValueString(
 				$userId,
-				'spreed',
+				Application::APP_ID,
 				UserPreference::CONVERSATIONS_UNARCHIVE,
 			);
 
@@ -1090,9 +1110,9 @@ class Config {
 	 */
 	public function getConversationsTagsShowUnread(?string $userId): string {
 		if ($userId !== null) {
-			$userSetting = $this->config->getUserValue(
+			$userSetting = $this->userConfig->getValueString(
 				$userId,
-				'spreed',
+				Application::APP_ID,
 				UserPreference::CONVERSATIONS_TAGS_SHOW_UNREAD,
 			);
 
@@ -1149,5 +1169,241 @@ class Config {
 
 	public function getPlaySoundsDefaultForGuests(): bool {
 		return $this->appConfig->getAppValueBool(self::GUESTS_PLAY_SOUNDS);
+	}
+
+	/**
+	 * @return array<array-key, string>
+	 */
+	#[\Override]
+	public function getAppKeys(): array {
+		return $this->appConfig->getAppKeys();
+	}
+
+	/**
+	 * @param string $key
+	 * @param bool|null $lazy
+	 * @return bool
+	 */
+	#[\Override]
+	public function hasAppKey(string $key, ?bool $lazy = false): bool {
+		return $this->appConfig->hasAppKey($key);
+	}
+
+	/**
+	 * @param string $key
+	 * @param bool|null $lazy
+	 * @return bool
+	 */
+	#[\Override]
+	public function isSensitive(string $key, ?bool $lazy = false): bool {
+		return $this->appConfig->isSensitive($key, $lazy);
+	}
+
+	/**
+	 * @param string $key
+	 * @return bool
+	 */
+	#[\Override]
+	public function isLazy(string $key): bool {
+		return $this->appConfig->isLazy($key);
+	}
+
+	/**
+	 * @param string $key
+	 * @param bool $filtered
+	 * @return array<string, array<array-key, mixed>|scalar>
+	 */
+	#[\Override]
+	public function getAllAppValues(string $key = '', bool $filtered = false): array {
+		return $this->appConfig->getAllAppValues($key, $filtered);
+	}
+
+	/**
+	 * @param string $key
+	 * @param string $value
+	 * @return void
+	 * @throws \Exception
+	 */
+	#[\Override]
+	#[\Deprecated(message: 'Always use the typed setters')]
+	public function setAppValue(string $key, string $value): void {
+		throw new \Exception('Deprecated');
+	}
+
+	/**
+	 * @param string $key
+	 * @param string $value
+	 * @param bool $lazy
+	 * @param bool $sensitive
+	 * @return bool
+	 */
+	#[\Override]
+	public function setAppValueString(string $key, string $value, bool $lazy = false, bool $sensitive = false): bool {
+		return $this->appConfig->setAppValueString($key, $value, $lazy, $sensitive);
+	}
+
+	/**
+	 * @param string $key
+	 * @param int $value
+	 * @param bool $lazy
+	 * @param bool $sensitive
+	 * @return bool
+	 */
+	#[\Override]
+	public function setAppValueInt(string $key, int $value, bool $lazy = false, bool $sensitive = false): bool {
+		return $this->appConfig->setAppValueInt($key, $value, $lazy, $sensitive);
+	}
+
+	/**
+	 * @param string $key
+	 * @param float $value
+	 * @param bool $lazy
+	 * @param bool $sensitive
+	 * @return bool
+	 */
+	#[\Override]
+	public function setAppValueFloat(string $key, float $value, bool $lazy = false, bool $sensitive = false): bool {
+		return	$this->appConfig->setAppValueFloat($key, $value, $lazy, $sensitive);
+	}
+
+	/**
+	 * @param string $key
+	 * @param bool $value
+	 * @param bool $lazy
+	 * @return bool
+	 */
+	#[\Override]
+	public function setAppValueBool(string $key, bool $value, bool $lazy = false): bool {
+		return $this->appConfig->setAppValueBool($key, $value, $lazy);
+	}
+
+	/**
+	 * @param string $key
+	 * @param array $value
+	 * @param bool $lazy
+	 * @param bool $sensitive
+	 * @return bool
+	 */
+	#[\Override]
+	public function setAppValueArray(string $key, array $value, bool $lazy = false, bool $sensitive = false): bool {
+		return $this->appConfig->setAppValueArray($key, $value, $lazy, $sensitive);
+	}
+
+	/**
+	 * @param string $key
+	 * @param string $default
+	 * @return string
+	 * @throws \Exception
+	 */
+	#[\Override]
+	#[\Deprecated(message: 'Always use the typed getters')]
+	public function getAppValue(string $key, string $default = ''): string {
+		throw new \Exception('Deprecated');
+	}
+
+	/**
+	 * @param string $key
+	 * @param string $default
+	 * @param bool $lazy
+	 * @return string
+	 */
+	#[\Override]
+	public function getAppValueString(string $key, string $default = '', bool $lazy = false): string {
+		return $this->appConfig->getAppValueString($key, $default, $lazy);
+	}
+
+	/**
+	 * @param string $key
+	 * @param int $default
+	 * @param bool $lazy
+	 * @return int
+	 */
+	#[\Override]
+	public function getAppValueInt(string $key, int $default = 0, bool $lazy = false): int {
+		return $this->appConfig->getAppValueInt($key, $default, $lazy);
+	}
+
+	/**
+	 * @param string $key
+	 * @param float $default
+	 * @param bool $lazy
+	 * @return float
+	 */
+	#[\Override]
+	public function getAppValueFloat(string $key, float $default = 0, bool $lazy = false): float {
+		return $this->appConfig->getAppValueFloat($key, $default, $lazy);
+	}
+
+	/**
+	 * @param string $key
+	 * @param bool $default
+	 * @param bool $lazy
+	 * @return bool
+	 */
+	#[\Override]
+	public function getAppValueBool(string $key, bool $default = false, bool $lazy = false): bool {
+		return $this->appConfig->getAppValueBool($key, $default, $lazy);
+	}
+
+	/**
+	 * @param string $key
+	 * @param array $default
+	 * @param bool $lazy
+	 * @return array
+	 */
+	#[\Override]
+	public function getAppValueArray(string $key, array $default = [], bool $lazy = false): array {
+		return $this->appConfig->getAppValueArray($key, $default, $lazy);
+	}
+
+	/**
+	 * @param string $key
+	 * @return void
+	 */
+	#[\Override]
+	public function deleteAppValue(string $key): void {
+		$this->appConfig->deleteAppValue($key);
+	}
+
+	/**
+	 * @return void
+	 */
+	#[\Override]
+	public function deleteAppValues(): void {
+		$this->appConfig->deleteAppValues();
+	}
+
+	/**
+	 * @param string $userId
+	 * @param string $key
+	 * @param string $value
+	 * @param string|null $preCondition
+	 * @return void
+	 * @throws PreConditionNotMetException
+	 */
+	#[\Override]
+	public function setUserValue(string $userId, string $key, string $value, ?string $preCondition = null): void {
+		$this->appConfig->setUserValue($userId, $key, $value, $preCondition);
+	}
+
+	/**
+	 * @param string $userId
+	 * @param string $key
+	 * @param mixed $default
+	 * @return string
+	 */
+	#[\Override]
+	public function getUserValue(string $userId, string $key, string $default = ''): string {
+		return $this->appConfig->getUserValue($userId, $key, $default);
+	}
+
+	/**
+	 * @param string $userId
+	 * @param string $key
+	 * @return void
+	 */
+	#[\Override]
+	public function deleteUserValue(string $userId, string $key): void {
+		$this->appConfig->deleteUserValue($userId, $key);
 	}
 }

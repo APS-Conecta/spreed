@@ -16,6 +16,7 @@ use OCP\App\IAppManager;
 use OCP\AppFramework\Services\IAppConfig;
 use OCP\Capabilities\IPublicCapability;
 use OCP\Comments\ICommentsManager;
+use OCP\IAppConfig as IServerAppConfig;
 use OCP\ICache;
 use OCP\ICacheFactory;
 use OCP\IConfig;
@@ -140,6 +141,9 @@ class Capabilities implements IPublicCapability {
 		'announcement-preset',
 		'promote-demote-owner',
 		'matrix-rooms',
+		'mute-conversations',
+		'federation-signaling-auth',
+		'shared-items-link',
 	];
 
 	public const CONDITIONAL_FEATURES = [
@@ -179,6 +183,7 @@ class Capabilities implements IPublicCapability {
 		'classified-conversations',
 		'announcement-preset',
 		'matrix-rooms',
+		'federation-signaling-auth',
 	];
 
 	public const LOCAL_CONFIGS = [
@@ -186,6 +191,9 @@ class Capabilities implements IPublicCapability {
 			'allowed',
 			'folder',
 			'conversation-subfolders',
+			'default-allow-edit',
+			'default-original-quality',
+			'guest-uploads',
 		],
 		'call' => [
 			'predefined-backgrounds',
@@ -207,6 +215,7 @@ class Capabilities implements IPublicCapability {
 			'summary-threshold',
 			'style',
 			'matterbridge-enabled',
+			'mobile-preload-chat',
 		],
 		'conversations' => [
 			'can-create',
@@ -251,6 +260,7 @@ class Capabilities implements IPublicCapability {
 		private readonly IConfig $serverConfig,
 		private readonly Config $talkConfig,
 		private readonly IAppConfig $appConfig,
+		private readonly IServerAppConfig $serverAppConfig,
 		private readonly ICommentsManager $commentsManager,
 		private readonly IUserSession $userSession,
 		private readonly IAppManager $appManager,
@@ -275,6 +285,10 @@ class Capabilities implements IPublicCapability {
 			return [];
 		}
 
+		$conversationSubfoldersEnabled = $this->talkConfig->isConversationSubfoldersEnabled();
+		$publicUploadLinksAllowed = $this->shareManager->shareApiAllowLinks()
+			&& $this->shareManager->shareApiLinkAllowPublicUpload();
+
 		$capabilities = [
 			'features' => self::FEATURES,
 			'features-local' => self::LOCAL_FEATURES,
@@ -282,7 +296,10 @@ class Capabilities implements IPublicCapability {
 				'attachments' => [
 					'allowed' => $user instanceof IUser && $user->getBackendClassName() !== UserBackend::class,
 					// 'folder' => string,
-					'conversation-subfolders' => $this->talkConfig->isConversationSubfoldersEnabled(),
+					'conversation-subfolders' => $conversationSubfoldersEnabled,
+					'default-allow-edit' => $this->appConfig->getAppValueBool(Config::DEFAULT_ATTACHMENTS_ALLOW_EDIT),
+					'default-original-quality' => $this->appConfig->getAppValueBool(Config::DEFAULT_ATTACHMENTS_ORIGINAL_QUALITY),
+					'guest-uploads' => $conversationSubfoldersEnabled && $publicUploadLinksAllowed,
 				],
 				'call' => [
 					'enabled' => $this->appConfig->getAppValueInt(Config::ALLOWED_START_CALLS) !== Room::START_CALL_NOONE,
@@ -294,7 +311,7 @@ class Capabilities implements IPublicCapability {
 					// 'predefined-backgrounds-v2' => list<string>,
 					'can-upload-background' => false,
 					'sip-enabled' => $this->talkConfig->isSIPConfigured(),
-					'sip-dialout-enabled' => $this->talkConfig->isSIPDialOutEnabled(),
+					'sip-dialout-enabled' => $this->appConfig->getAppValueBool(Config::SIP_BRIDGE_DIALOUT),
 					'default-phone-region' => $this->serverConfig->getSystemValueString('default_phone_region'),
 					'can-enable-sip' => false,
 					'start-without-media' => $this->talkConfig->getCallsStartWithoutMedia($user?->getUID()),
@@ -315,7 +332,9 @@ class Capabilities implements IPublicCapability {
 					'typing-privacy' => Participant::PRIVACY_PUBLIC,
 					'summary-threshold' => max(1, $this->appConfig->getAppValueInt(Config::SUMMARY_THRESHOLD)),
 					'style' => $this->talkConfig->getChatStyle($user?->getUID()),
-					'matterbridge-enabled' => $user instanceof IUser && $this->serverConfig->getAppValue('spreed', 'enable_matterbridge', '0') === '1',
+					'matterbridge-enabled' => $user instanceof IUser && $this->appConfig->getAppValueBool(Config::MATTERBRIDGE_ENABLED),
+					'mobile-preload-chat' => $this->appConfig->getAppValueBool(Config::MOBILE_PRELOAD_CHAT),
+					'moderators-edit-messages' => $this->appConfig->getAppValueBool(Config::MODERATORS_EDIT_MESSAGES),
 				],
 				'conversations' => [
 					'can-create' => $user instanceof IUser && !$this->talkConfig->isNotAllowedToCreateConversations($user),
@@ -341,7 +360,7 @@ class Capabilities implements IPublicCapability {
 					'enabled' => $user instanceof IUser && $this->talkConfig->isMatrixEnabled(),
 				],
 				'previews' => [
-					'max-gif-size' => $this->appConfig->getAppValueInt(Config::MAX_GIF_SIZE, 3145728),
+					'max-gif-size' => $this->appConfig->getAppValueInt(Config::MAX_GIF_SIZE),
 				],
 				'signaling' => [
 					'session-ping-limit' => max(0, $this->appConfig->getAppValueInt(Config::SESSION_PING_LIMIT)),
@@ -365,7 +384,7 @@ class Capabilities implements IPublicCapability {
 			'version' => $this->appManager->getAppVersion('spreed'),
 		];
 
-		if ($this->serverConfig->getAppValue('core', 'backgroundjobs_mode', 'ajax') === 'cron') {
+		if ($this->serverAppConfig->getValueString('core', 'backgroundjobs_mode', 'ajax') === 'cron') {
 			$capabilities['features'][] = 'message-expiration';
 		}
 
@@ -377,9 +396,9 @@ class Capabilities implements IPublicCapability {
 			if ($this->talkConfig->isFederationEnabled() && $this->talkConfig->isFederationEnabledForUserId($user)) {
 				$capabilities['config']['federation'] = [
 					'enabled' => true,
-					'incoming-enabled' => $this->appConfig->getAppValueBool('federation_incoming_enabled', true),
-					'outgoing-enabled' => $this->appConfig->getAppValueBool('federation_outgoing_enabled', true),
-					'only-trusted-servers' => $this->appConfig->getAppValueBool('federation_only_trusted_servers'),
+					'incoming-enabled' => $this->appConfig->getAppValueBool(Config::FEDERATION_INCOMING_ENABLED),
+					'outgoing-enabled' => $this->appConfig->getAppValueBool(Config::FEDERATION_OUTGOING_ENABLED),
+					'only-trusted-servers' => $this->appConfig->getAppValueBool(Config::FEDERATION_ONLY_TRUSTED_SERVERS),
 				];
 			}
 
@@ -394,8 +413,8 @@ class Capabilities implements IPublicCapability {
 			$capabilities['config']['signaling']['hello-v2-token-key'] = $pubKey;
 		}
 
-		$includeBrandedBackgrounds = $user instanceof IUser || $this->appConfig->getAppValueBool('backgrounds_branded_for_guests');
-		$includeDefaultBackgrounds = !$user instanceof IUser || $this->appConfig->getAppValueBool('backgrounds_default_for_users', true);
+		$includeBrandedBackgrounds = $user instanceof IUser || $this->appConfig->getAppValueBool(Config::BACKGROUNDS_BRANDED_FOR_GUESTS);
+		$includeDefaultBackgrounds = !$user instanceof IUser || $this->appConfig->getAppValueBool(Config::BACKGROUNDS_DEFAULT_FOR_USERS);
 
 		$predefinedBackgrounds = [];
 		$defaultBackgrounds = $this->getBackgroundsFromDirectory(__DIR__ . '/../img/backgrounds', '_default');
@@ -414,7 +433,7 @@ class Capabilities implements IPublicCapability {
 		$capabilities['config']['call']['predefined-backgrounds-v2'] = array_values($predefinedBackgrounds);
 
 		if ($user instanceof IUser) {
-			$userAllowedToUpload = $this->appConfig->getAppValueBool('backgrounds_upload_users', true);
+			$userAllowedToUpload = $this->appConfig->getAppValueBool(Config::BACKGROUNDS_UPLOAD_USERS);
 			if ($userAllowedToUpload) {
 				$quota = $user->getQuota();
 				if ($quota !== 'none') {
@@ -448,8 +467,7 @@ class Capabilities implements IPublicCapability {
 			$capabilities['config']['call']['external-call-service'] = $callService;
 		}
 
-		if ($this->shareManager->shareApiAllowLinks()
-			&& $this->shareManager->shareApiLinkAllowPublicUpload()) {
+		if ($publicUploadLinksAllowed) {
 			$capabilities['features'][] = 'recording-chunked-upload';
 		}
 

@@ -8,7 +8,6 @@ declare(strict_types=1);
 
 namespace OCA\Talk\Tests\php;
 
-use OCA\Talk\Config;
 use OCA\Talk\Exceptions\GuestImportException;
 use OCA\Talk\GuestManager;
 use OCA\Talk\Model\Attendee;
@@ -17,6 +16,7 @@ use OCA\Talk\Room;
 use OCA\Talk\Service\ParticipantService;
 use OCA\Talk\Service\PollService;
 use OCA\Talk\Service\RoomService;
+use OCP\AppFramework\Services\IAppConfig;
 use OCP\Defaults;
 use OCP\EventDispatcher\IEventDispatcher;
 use OCP\IDateTimeZone;
@@ -31,7 +31,7 @@ use Psr\Log\LoggerInterface;
 use Test\TestCase;
 
 class GuestManagerTest extends TestCase {
-	protected Config&MockObject $talkConfig;
+	protected IAppConfig&MockObject $appConfig;
 	protected IEmailValidator&MockObject $emailValidator;
 	protected IMailer&MockObject $mailer;
 	protected Defaults&MockObject $defaults;
@@ -47,7 +47,7 @@ class GuestManagerTest extends TestCase {
 
 	public function setUp(): void {
 		parent::setUp();
-		$this->talkConfig = $this->createMock(Config::class);
+		$this->appConfig = $this->createMock(IAppConfig::class);
 		$this->emailValidator = $this->createMock(IEmailValidator::class);
 		$this->mailer = $this->createMock(IMailer::class);
 		$this->defaults = $this->createMock(Defaults::class);
@@ -66,7 +66,7 @@ class GuestManagerTest extends TestCase {
 		if (!empty($methods)) {
 			return $this->getMockBuilder(GuestManager::class)
 				->setConstructorArgs([
-					$this->talkConfig,
+					$this->appConfig,
 					$this->emailValidator,
 					$this->mailer,
 					$this->defaults,
@@ -85,7 +85,7 @@ class GuestManagerTest extends TestCase {
 		}
 
 		return new GuestManager(
-			$this->talkConfig,
+			$this->appConfig,
 			$this->emailValidator,
 			$this->mailer,
 			$this->defaults,
@@ -192,5 +192,19 @@ class GuestManagerTest extends TestCase {
 		$this->expectExceptionMessage('Cannot send email for classified conversation');
 
 		$this->getGuestManager()->sendEmailInvitation($room, $participant);
+	}
+
+	public function testImportEmailsThrowsForTeamConversation(): void {
+		$room = $this->createMock(Room::class);
+		$room->method('getObjectType')->willReturn(Room::OBJECT_TYPE_TEAM);
+
+		$this->participantService->expects(self::never())
+			->method('inviteEmailAddress');
+
+		$this->expectException(GuestImportException::class);
+		$this->expectExceptionMessage(GuestImportException::REASON_ROOM);
+
+		$guestManager = $this->getGuestManager(['sendEmailInvitation']);
+		$guestManager->importEmails($room, __DIR__ . '/data/import-valid-only-email.csv', false);
 	}
 }

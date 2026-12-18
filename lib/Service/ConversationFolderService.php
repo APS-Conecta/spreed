@@ -11,6 +11,7 @@ namespace OCA\Talk\Service;
 use OCA\Talk\Config as TalkConfig;
 use OCA\Talk\Room;
 use OCP\Constants;
+use OCP\Files\FileInfo;
 use OCP\Files\Folder;
 use OCP\Files\IFilenameValidator;
 use OCP\Files\IRootFolder;
@@ -33,6 +34,7 @@ use Psr\Log\LoggerInterface;
  */
 class ConversationFolderService {
 	public const UPDATABLE_SUFFIX = ' (u)';
+	public const GUESTS_FOLDER = 'Guests';
 
 	public function __construct(
 		private readonly TalkConfig $talkConfig,
@@ -70,6 +72,30 @@ class ConversationFolderService {
 	 * @throws \OCP\Files\NotPermittedException if a folder cannot be created
 	 */
 	public function getOrCreateSubfolder(string $userId, Room $room, bool $allowUpdate): Folder {
+		$subfolderName = $this->talkConfig->getConversationSubfolderName($userId, $allowUpdate);
+		return $this->getOrCreateNamedSubfolder($userId, $room, $subfolderName, $allowUpdate);
+	}
+
+	/**
+	 * Returns the Guests folder of the user (e.g. Talk/Room Name-token/Guests/),
+	 * creating it and the room share if not yet present.
+	 *
+	 * @throws NotEnoughSpaceException if the user's quota is exhausted
+	 * @throws \RuntimeException if a path component exists but is not a folder
+	 * @throws \OCP\Files\NotPermittedException if a folder cannot be created
+	 */
+	public function getOrCreateGuestsFolder(string $userId, Room $room): Folder {
+		return $this->getOrCreateNamedSubfolder($userId, $room, self::GUESTS_FOLDER, false);
+	}
+
+	/**
+	 * Share the Guests folder with the conversation again, in case its owner removed the share
+	 */
+	public function shareGuestsFolder(Folder $guestsFolder, string $userId, Room $room): void {
+		$this->ensureSubfolderShared($guestsFolder, $userId, $room->getToken(), false);
+	}
+
+	private function getOrCreateNamedSubfolder(string $userId, Room $room, string $subfolderName, bool $allowUpdate): Folder {
 		$userFolder = $this->rootFolder->getUserFolder($userId);
 
 		$freeSpace = $userFolder->getFreeSpace();
@@ -102,7 +128,6 @@ class ConversationFolderService {
 		}
 
 		// Get or create user subfolder (e.g. Talk/Room Name-token/Alice-alice/)
-		$subfolderName = $this->talkConfig->getConversationSubfolderName($userId, $allowUpdate);
 		try {
 			$subfolder = $convFolder->get($subfolderName);
 			if (!$subfolder instanceof Folder) {
@@ -128,15 +153,52 @@ class ConversationFolderService {
 	 * @throws \RuntimeException if the Draft path exists but is not a directory
 	 */
 	public function getOrCreateDraftFolder(Folder $subfolder): Folder {
+		return $this->getOrCreateSiblingFolder($subfolder, 'Draft');
+	}
+
+	/**
+	 * Returns the folder for attachments of deleted messages, a non-shared
+	 * sibling of the user subfolder (e.g. Talk/Group Chat-abc123/Deleted/).
+	 *
+	 * @throws \RuntimeException if the Deleted path exists but is not a directory
+	 */
+	public function getOrCreateDeletedFolder(Folder $subfolder): Folder {
+		return $this->getOrCreateSiblingFolder($subfolder, 'Deleted');
+	}
+
+	private function getOrCreateSiblingFolder(Folder $subfolder, string $name): Folder {
 		$convFolder = $subfolder->getParent();
 		try {
-			$draft = $convFolder->get('Draft');
-			if (!$draft instanceof Folder) {
-				throw new \RuntimeException('Draft path inside conversation folder is not a directory');
+			$folder = $convFolder->get($name);
+			if (!$folder instanceof Folder) {
+				throw new \RuntimeException($name . ' path inside conversation folder is not a directory');
 			}
-			return $draft;
+			return $folder;
 		} catch (NotFoundException) {
-			return $convFolder->newFolder('Draft');
+			return $convFolder->newFolder($name);
+		}
+	}
+
+	/**
+	 * Move an attachment out of the room-shared user subfolder into the
+	 * non-shared Deleted folder, so only the owner can still access it.
+	 * Does nothing when the file is no longer inside a folder shared with the room.
+	 *
+	 * @throws \OCP\Files\NotPermittedException
+	 */
+	public function moveToDeletedFolder(string $ownerId, string $token, int $fileId): void {
+		$node = $this->rootFolder->getUserFolder($ownerId)->getFirstNodeById($fileId);
+		if ($node === null || $node->getType() !== FileInfo::TYPE_FILE) {
+			return;
+		}
+
+		$parent = $node->getParent();
+		$shares = $this->shareManager->getSharesBy($ownerId, IShare::TYPE_ROOM, $parent, false, -1);
+		foreach ($shares as $share) {
+			if ($share->getSharedWith() === $token) {
+				$this->finalizeUploadedFile($this->getOrCreateDeletedFolder($parent), $node, $node->getName());
+				return;
+			}
 		}
 	}
 
@@ -169,7 +231,7 @@ class ConversationFolderService {
 	 * @return array{from: string, to: string, node: Node}
 	 */
 	public function finalizeUploadedFile(Folder $subfolder, Node $node, string $desiredName): array {
-		$finalName = $this->findUniqueName($subfolder, $desiredName, $node);
+		$finalName = $this->findUniqueName($subfolder, $this->filenameValidator->sanitizeFilename($desiredName), $node);
 		$targetPath = $subfolder->getPath() . '/' . $finalName;
 		$finalNode = $node;
 		if ($node->getPath() !== $targetPath) {

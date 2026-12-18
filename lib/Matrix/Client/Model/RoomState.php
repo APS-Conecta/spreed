@@ -12,8 +12,6 @@ namespace OCA\Talk\Matrix\Client\Model;
  * Current state of a room, built by applying state events in order
  */
 final class RoomState {
-	public const TYPE_SPACE = 'm.space';
-
 	public ?string $name = null;
 	public ?string $topic = null;
 	public ?string $canonicalAlias = null;
@@ -23,6 +21,8 @@ final class RoomState {
 	/** @var list<string> Creators with the creator level, since room version 12 */
 	public array $creators = [];
 	public bool $encrypted = false;
+	/** Algorithm of m.room.encryption, empty when it is missing */
+	public string $encryptionAlgorithm = '';
 	/** Room key rotation of m.room.encryption, null for the default */
 	public ?int $rotationPeriodMs = null;
 	public ?int $rotationPeriodMsgs = null;
@@ -61,7 +61,9 @@ final class RoomState {
 				}
 				break;
 			case 'm.room.encryption':
+				// Encryption can not be turned off again, an unknown algorithm only stops sending
 				$this->encrypted = true;
+				$this->encryptionAlgorithm = is_string($content['algorithm'] ?? null) ? mb_substr($content['algorithm'], 0, 255) : '';
 				$this->rotationPeriodMs = is_int($content['rotation_period_ms'] ?? null) && $content['rotation_period_ms'] > 0 ? $content['rotation_period_ms'] : null;
 				$this->rotationPeriodMsgs = is_int($content['rotation_period_msgs'] ?? null) && $content['rotation_period_msgs'] > 0 ? $content['rotation_period_msgs'] : null;
 				break;
@@ -96,8 +98,12 @@ final class RoomState {
 		return new PowerLevels($this->powerLevels, $this->creator, $this->creators);
 	}
 
-	public function isSpace(): bool {
-		return $this->roomType === self::TYPE_SPACE;
+	/**
+	 * Rooms without a type are conversations, typed rooms such as spaces
+	 * serve other purposes and are not mirrored
+	 */
+	public function isConversation(): bool {
+		return $this->roomType === null;
 	}
 
 	/** @return array<string, Member> */

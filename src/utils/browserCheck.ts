@@ -6,6 +6,7 @@
 import { showError, TOAST_PERMANENT_TIMEOUT } from '@nextcloud/dialogs'
 import { t } from '@nextcloud/l10n'
 import { UAParser } from 'ua-parser-js'
+import { isChromeFamily } from 'ua-parser-js/browser-detection'
 
 const parser = new UAParser()
 const browser = parser.getBrowser()
@@ -35,6 +36,11 @@ export const isYandex = browser.name === 'Yandex'
 export const majorVersion = browser.major ? parseInt(browser.major, 10) : 0
 
 /**
+ * Is the browser using the WebKit engine (Safari, or any browser on iOS)
+ */
+export const isWebKit = isSafari || isIOS
+
+/**
  * WebRTC feature support
  */
 
@@ -48,12 +54,7 @@ export const supportsScreenSharing = window.isSecureContext
 /**
  * Is the browser Chromium-based
  */
-export const isChromium = isChrome
-	|| isOpera
-	|| isSafari
-	|| isEdge
-	|| isBrave
-	|| isYandex
+export const isChromium = isChromeFamily(parser.getResult())
 
 /**
  * Is the browser fully supported by Talk
@@ -88,4 +89,40 @@ export function checkBrowser() {
 	if (!isFullySupported) {
 		showError(unsupportedWarning, { timeout: TOAST_PERMANENT_TIMEOUT })
 	}
+}
+
+/**
+ * Check if the browser supports WebRTC Encoded Transform (i.e. Firefox).
+ */
+export function supportsEncodedTransform() {
+	return (window.RTCRtpScriptTransform && window.RTCRtpSender && 'transform' in RTCRtpSender.prototype)
+}
+
+/**
+ * Check if the browser supports insertable streams (i.e. Chromium).
+ */
+function detectInsertableStreams() {
+	if (!(window.RTCRtpReceiver && 'createEncodedStreams' in RTCRtpReceiver.prototype && window.RTCRtpSender && 'createEncodedStreams' in RTCRtpSender.prototype)) {
+		return false
+	}
+
+	// Feature-detect transferable streams which we need to operate in a worker.
+	// See https://groups.google.com/a/chromium.org/g/blink-dev/c/1LStSgBt6AM/m/hj0odB8pCAAJ
+	const stream = new ReadableStream()
+	try {
+		window.postMessage(stream, '*', [stream])
+		return true
+	} catch {
+		return false
+	}
+}
+
+let insertableStreamsSupported: boolean | undefined
+
+/**
+ * Cached result of detectInsertableStreams(), it can't change on the same page.
+ */
+export function supportsInsertableStreams() {
+	insertableStreamsSupported ??= detectInsertableStreams()
+	return insertableStreamsSupported
 }

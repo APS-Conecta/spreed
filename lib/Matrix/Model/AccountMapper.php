@@ -47,11 +47,33 @@ class AccountMapper extends QBMapper {
 	/**
 	 * @throws DoesNotExistException
 	 */
+	public function getById(string $id): Account {
+		$qb = $this->db->getQueryBuilder();
+		$qb->select('*')
+			->from($this->getTableName())
+			->where($qb->expr()->eq('id', $qb->createNamedParameter($id)));
+		return $this->findEntity($qb);
+	}
+
+	/**
+	 * @throws DoesNotExistException
+	 */
 	public function getByUserId(string $userId): Account {
 		$qb = $this->db->getQueryBuilder();
 		$qb->select('*')
 			->from($this->getTableName())
 			->where($qb->expr()->eq('user_id', $qb->createNamedParameter($userId)));
+		return $this->findEntity($qb);
+	}
+
+	/**
+	 * @throws DoesNotExistException
+	 */
+	public function getByMxid(string $mxid): Account {
+		$qb = $this->db->getQueryBuilder();
+		$qb->select('*')
+			->from($this->getTableName())
+			->where($qb->expr()->eq('mxid', $qb->createNamedParameter($mxid)));
 		return $this->findEntity($qb);
 	}
 
@@ -73,24 +95,6 @@ class AccountMapper extends QBMapper {
 			$qb->andWhere($qb->expr()->eq('homeserver_id', $qb->createNamedParameter($homeserverId)));
 		}
 		return $this->findEntities($qb);
-	}
-
-	/**
-	 * @param list<string> $mxids
-	 * @return array<string, Account> indexed by Matrix user id
-	 */
-	public function getByMxids(array $mxids): array {
-		$accounts = [];
-		foreach (array_chunk($mxids, IQueryBuilder::MAX_IN_PARAMETERS) as $chunk) {
-			$qb = $this->db->getQueryBuilder();
-			$qb->select('*')
-				->from($this->getTableName())
-				->where($qb->expr()->in('mxid', $qb->createNamedParameter($chunk, IQueryBuilder::PARAM_STR_ARRAY)));
-			foreach ($this->findEntities($qb) as $account) {
-				$accounts[$account->getMxid()] = $account;
-			}
-		}
-		return $accounts;
 	}
 
 	/** @return list<Account> */

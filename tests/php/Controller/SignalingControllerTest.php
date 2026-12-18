@@ -8,6 +8,8 @@ declare(strict_types=1);
 
 namespace OCA\Talk\Tests\php\Controller;
 
+use OC\AppFramework\Services\AppConfig;
+use OCA\Talk\AppInfo\Application;
 use OCA\Talk\Authenticator;
 use OCA\Talk\Chat\CommentsManager;
 use OCA\Talk\Config;
@@ -31,11 +33,13 @@ use OCA\Talk\Signaling\RoomPropertiesHelper;
 use OCA\Talk\TalkSession;
 use OCP\App\IAppManager;
 use OCP\AppFramework\Http;
+use OCP\AppFramework\Http\DataResponse;
 use OCP\AppFramework\Services\IAppConfig;
 use OCP\AppFramework\Utility\ITimeFactory;
 use OCP\Config\IUserConfig;
 use OCP\EventDispatcher\IEventDispatcher;
 use OCP\Files\IFilenameValidator;
+use OCP\ICacheFactory;
 use OCP\IConfig;
 use OCP\IDBConnection;
 use OCP\IGroupManager;
@@ -88,12 +92,16 @@ class SignalingControllerTest extends TestCase {
 	protected IDBConnection $dbConnection;
 	protected IConfig $serverConfig;
 	protected ?Config $config = null;
-	protected IAppConfig&MockObject $appConfig;
+	protected IAppConfig $appConfig;
 	protected ?string $userId = null;
+	protected ?IUserConfig $userConfig = null;
 	protected ?ISecureRandom $secureRandom = null;
 	protected ?IEventDispatcher $dispatcher = null;
 
 	private ?CustomInputSignalingController $controller = null;
+
+	private const string SIP_BRIDGE_SECRET = 'MySIPSecretValueMySIPSecretValue1234';
+	private const string SIGNALING_SECRET = 'MySecretValueMySecretValue1234567890';
 
 	public function setUp(): void {
 		parent::setUp();
@@ -101,20 +109,17 @@ class SignalingControllerTest extends TestCase {
 		$this->userId = 'testUser';
 		$this->secureRandom = \OCP\Server::get(ISecureRandom::class);
 		$this->request = $this->createMock(IRequest::class);
-		/** @var MockObject|IAppConfig $appConfig */
-		$this->appConfig = $this->createMock(IAppConfig::class);
 		$timeFactory = $this->createMock(ITimeFactory::class);
 		$groupManager = $this->createMock(IGroupManager::class);
 		$this->serverConfig = \OCP\Server::get(IConfig::class);
-		$this->serverConfig->setAppValue('spreed', 'signaling_servers', json_encode([
-			'secret' => 'MySecretValueMySecretValue1234567890',
-		]));
-		$this->serverConfig->setAppValue('spreed', 'signaling_ticket_secret', 'the-app-ticket-secret');
-		$this->serverConfig->setUserValue($this->userId, 'spreed', 'signaling_ticket_secret', 'the-user-ticket-secret');
+		$this->appConfig = $this->getRealAppConfig();
+		$this->userConfig = \OCP\Server::get(IUserConfig::class);
+		$this->userConfig->setValueString($this->userId, Application::APP_ID, Config::SIGNALING_TICKET_SECRET, 'the-user-ticket-secret');
+		$this->appConfig->setAppValueArray(Config::SIGNALING_SERVERS, ['servers' => [], 'secret' => self::SIGNALING_SECRET]);
 		$this->userManager = $this->createMock(IUserManager::class);
 		$this->dispatcher = \OCP\Server::get(IEventDispatcher::class);
 		$urlGenerator = $this->createMock(IURLGenerator::class);
-		$this->config = new Config($this->serverConfig, $this->appConfig, $this->createMock(IUserConfig::class), $this->secureRandom, $groupManager, $this->userManager, $urlGenerator, $timeFactory, $this->dispatcher, $this->createMock(IFilenameValidator::class));
+		$this->config = new Config($this->serverConfig, $this->appConfig, $this->userConfig, $this->secureRandom, $groupManager, $this->userManager, $urlGenerator, $timeFactory, $this->dispatcher, $this->createMock(IFilenameValidator::class));
 		$this->serverSession = $this->createMock(ISession::class);
 		$this->session = $this->createMock(TalkSession::class);
 		$this->dbConnection = \OCP\Server::get(IDBConnection::class);
@@ -125,7 +130,12 @@ class SignalingControllerTest extends TestCase {
 		$this->sessionService = $this->createMock(SessionService::class);
 		$this->messages = $this->createMock(Messages::class);
 		$this->timeFactory = $this->createMock(ITimeFactory::class);
-		$this->checksumVerificationService = new ChecksumVerificationService();
+		$this->checksumVerificationService = new ChecksumVerificationService(
+			$this->config,
+			$this->createMock(IRequest::class),
+			$this->createMock(ICacheFactory::class),
+			$this->createMock(ITimeFactory::class),
+		);
 		$this->banService = $this->createMock(BanService::class);
 		$this->logger = $this->createMock(LoggerInterface::class);
 		$this->authenticator = $this->createMock(Authenticator::class);
@@ -133,11 +143,24 @@ class SignalingControllerTest extends TestCase {
 		$this->recreateSignalingController();
 	}
 
+	protected function getAppConfig(): IAppConfig {
+		return $this->appConfig;
+	}
+
+	protected function getRealAppConfig(): AppConfig {
+		return new AppConfig(
+			\OCP\Server::get(IConfig::class),
+			\OCP\Server::get(\OCP\IAppConfig::class),
+			'spreed',
+		);
+	}
+
 	private function recreateSignalingController() {
 		$this->controller = new CustomInputSignalingController(
 			'spreed',
 			$this->request,
 			$this->config,
+			$this->appConfig,
 			$this->signalingManager,
 			$this->serverSession,
 			$this->session,
@@ -380,6 +403,68 @@ class SignalingControllerTest extends TestCase {
 		$this->assertSame($expectedTurnServers, $settings['turnservers']);
 	}
 
+	public function testGetSettingsFederatedConversationUsesHostTurnServers(): void {
+		$this->config = $this->createMock(Config::class);
+		$this->recreateSignalingController();
+
+		$this->config->method('getStunServers')->willReturn(['stun.local.example:443']);
+		$this->config->method('getTurnSettings')->willReturn([[
+			'schemes' => 'turn',
+			'server' => 'turn.local.example:3478',
+			'username' => 'localUserName',
+			'password' => 'localPassword',
+			'protocols' => 'udp',
+		]]);
+		$this->config->method('getSignalingMode')->willReturn(Config::SIGNALING_EXTERNAL);
+		$this->config->method('getSignalingServers')->willReturn([['server' => 'https://signaling.local.example']]);
+		$this->config->method('getSignalingTicket')->willReturn('ticket');
+		$this->config->method('getFederationSignalingAuthTicket')->willReturn('federationTicket');
+
+		$room = $this->createMock(Room::class);
+		$room->method('isFederatedConversation')->willReturn(true);
+		$room->method('getRemoteServer')->willReturn('https://host.example');
+		$room->method('getRemoteToken')->willReturn('remoteToken');
+		$this->manager->method('getRoomForUserByToken')
+			->with('localToken', $this->userId)
+			->willReturn($room);
+		$this->participantService->method('getParticipant')
+			->willReturn($this->createMock(Participant::class));
+
+		$hostTurnServer = [
+			'urls' => ['turn:turn.host.example:3478?transport=udp'],
+			'username' => 'hostUserName',
+			'credential' => 'hostPassword',
+		];
+		$proxy = $this->createMock(\OCA\Talk\Federation\Proxy\TalkV1\Controller\SignalingController::class);
+		$proxy->method('getSettings')
+			->willReturn(new DataResponse([
+				'server' => 'https://signaling.host.example',
+				'stunservers' => [['urls' => ['stun:stun.host.example:443']]],
+				'turnservers' => [$hostTurnServer],
+				'helloAuthParams' => ['2.0' => ['token' => 'hostHelloToken']],
+			]));
+		$this->overwriteService(\OCA\Talk\Federation\Proxy\TalkV1\Controller\SignalingController::class, $proxy);
+
+		try {
+			$settings = $this->controller->getSettings('localToken')->getData();
+		} finally {
+			$this->restoreService(\OCA\Talk\Federation\Proxy\TalkV1\Controller\SignalingController::class);
+		}
+
+		$this->assertSame([['urls' => ['stun:stun.local.example:443']]], $settings['stunservers']);
+		$this->assertSame([
+			$hostTurnServer,
+			[
+				'urls' => ['turn:turn.local.example:3478?transport=udp'],
+				'username' => 'localUserName',
+				'credential' => 'localPassword',
+			],
+		], $settings['turnservers']);
+		$this->assertSame('https://signaling.host.example', $settings['federation']['server']);
+		$this->assertSame('hostHelloToken', $settings['federation']['helloAuthParams']['token']);
+		$this->assertSame('remoteToken', $settings['federation']['roomId']);
+	}
+
 	public static function dataIsTryingToPublishMedia(): array {
 		// For simplicity the SDP contains only the relevant fields and it is
 		// not a valid SDP
@@ -546,6 +631,46 @@ class SignalingControllerTest extends TestCase {
 		$this->assertSame($expectedVideoResult, self::invokePrivate($this->controller, 'isTryingToPublishMedia', [$sdp, 'video']));
 	}
 
+	public static function dataSendMessagesOfferPermissions(): array {
+		$sdp = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=sendrecv\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=sendrecv\r\n";
+		$recvOnlySdp = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=recvonly\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=recvonly\r\n";
+		return [
+			'video allowed' => [Attendee::PERMISSIONS_MAX_DEFAULT, ['roomType' => 'video', 'payload' => ['sdp' => $sdp]], true],
+			'screen allowed' => [Attendee::PERMISSIONS_MAX_DEFAULT, ['roomType' => 'screen', 'payload' => ['sdp' => $sdp]], true],
+			'video denied' => [Attendee::PERMISSIONS_DEFAULT, ['roomType' => 'video', 'payload' => ['sdp' => $sdp]], false],
+			'screen denied' => [Attendee::PERMISSIONS_DEFAULT, ['roomType' => 'screen', 'payload' => ['sdp' => $sdp]], false],
+			'video recvonly' => [Attendee::PERMISSIONS_DEFAULT, ['roomType' => 'video', 'payload' => ['sdp' => $recvOnlySdp]], true],
+			'missing roomType' => [Attendee::PERMISSIONS_DEFAULT, ['payload' => ['sdp' => $sdp]], false],
+			'invalid roomType' => [Attendee::PERMISSIONS_DEFAULT, ['roomType' => 'other', 'payload' => ['sdp' => $sdp]], false],
+			'missing roomType with permissions' => [Attendee::PERMISSIONS_MAX_DEFAULT, ['payload' => ['sdp' => $sdp]], false],
+			'missing sdp' => [Attendee::PERMISSIONS_MAX_DEFAULT, ['roomType' => 'video', 'payload' => []], false],
+		];
+	}
+
+	#[DataProvider('dataSendMessagesOfferPermissions')]
+	public function testSendMessagesOfferPermissions(int $permissions, array $message, bool $expectedDelivered): void {
+		$this->session->method('getSessionForRoom')
+			->with('token')
+			->willReturn('sender');
+		$room = $this->createMock(Room::class);
+		$this->manager->method('getRoomForSession')
+			->willReturn($room);
+		$participant = $this->createMock(Participant::class);
+		$participant->method('getPermissions')
+			->willReturn($permissions);
+		$this->participantService->method('getParticipantBySession')
+			->willReturn($participant);
+
+		$this->messages->expects($expectedDelivered ? $this->once() : $this->never())
+			->method('addMessage');
+
+		$this->controller->sendMessages('token', json_encode([[
+			'ev' => 'message',
+			'sessionId' => 'sender',
+			'fn' => json_encode(array_merge(['to' => 'receiver', 'type' => 'offer'], $message)),
+		]]));
+	}
+
 	private function validateBackendRandom($data, $random, $checksum) {
 		if (empty($random) || strlen((string)$random) < 32) {
 			return false;
@@ -553,7 +678,11 @@ class SignalingControllerTest extends TestCase {
 		if (empty($checksum)) {
 			return false;
 		}
-		$hash = hash_hmac('sha256', $random . $data, $this->config->getSignalingSecret());
+
+		$this->appConfig->setAppValueString(Config::SIGNALING_SERVERS_SECRET, 'MySecretValueMySecretValue1234567890');
+		$signalingSecret = $this->appConfig->getAppValueString(Config::SIGNALING_SERVERS_SECRET);
+
+		$hash = hash_hmac('sha256', $random . $data, $signalingSecret);
 		return hash_equals($hash, strtolower((string)$checksum));
 	}
 
@@ -561,7 +690,10 @@ class SignalingControllerTest extends TestCase {
 		if (empty($random) || strlen((string)$random) < 32) {
 			return false;
 		}
-		$hash = hash_hmac('sha256', $random . $data, $this->config->getSignalingSecret());
+
+		$this->appConfig->setAppValueString(Config::SIGNALING_SERVERS_SECRET, 'MySecretValueMySecretValue1234567890');
+		$signalingSecret = $this->appConfig->getAppValueString(Config::SIGNALING_SERVERS_SECRET);
+		$hash = hash_hmac('sha256', $random . $data, $signalingSecret);
 		return $hash;
 	}
 
@@ -570,6 +702,8 @@ class SignalingControllerTest extends TestCase {
 		$data = '{"type":"auth","auth":{"version":"1.0","params":{"hello":"world"}}}';
 		$random = 'afb6b872ab03e3376b31bf0af601067222ff7990335ca02d327071b73c0119c6';
 		$checksum = '37455eb661e5a4bc81cc7e1b10beb2cf09c30d0161f82ce12afcc108dd76e4f3';
+		$this->assertEquals('37455eb661e5a4bc81cc7e1b10beb2cf09c30d0161f82ce12afcc108dd76e4f3', hash_hmac('sha256', 'afb6b872ab03e3376b31bf0af601067222ff7990335ca02d327071b73c0119c6{"type":"auth","auth":{"version":"1.0","params":{"hello":"world"}}}', 'MySecretValueMySecretValue1234567890'));
+		$this->assertEquals('02dea65abdd2b67b751e6799711df7346c3a7ae3a3de5262bcc75074a87bcf47', hash_hmac('sha256', 'afb6b872ab03e3376b31bf0af601067222ff7990335ca02d327071b73c0119c6{"type":"auth","auth":{"version":"1.0","params":{"hello":"world"}}}', ''));
 		$this->assertEquals($checksum, $this->calculateBackendChecksum($data, $random));
 		$this->assertTrue($this->validateBackendRandom($data, $random, $checksum));
 	}
@@ -1370,12 +1504,12 @@ class SignalingControllerTest extends TestCase {
 		$dispatcher = \OCP\Server::get(IEventDispatcher::class);
 		/** @var ParticipantService $participantService */
 		$participantService = \OCP\Server::get(ParticipantService::class);
+		$appConfig = $this->getRealAppConfig();
 
 		$this->manager = new Manager(
 			$dbConnection,
-			\OCP\Server::get(IConfig::class),
 			$this->createMock(Config::class),
-			$this->appConfig,
+			$appConfig,
 			\OCP\Server::get(IAppManager::class),
 			\OCP\Server::get(AttendeeMapper::class),
 			\OCP\Server::get(SessionMapper::class),
@@ -1454,15 +1588,13 @@ class SignalingControllerTest extends TestCase {
 		$this->assertEquals($newSessionId, $participant->getSession()->getSessionId());
 	}
 
-	private const string SIP_BRIDGE_SECRET = 'MySIPSecretValueMySIPSecretValue1234';
-
 	private function sipBridgeChecksum(string $data, string $random): string {
 		return hash_hmac('sha256', $random . $data, self::SIP_BRIDGE_SECRET);
 	}
 
 	private function setUpSIPBridgeConfig(): void {
-		$this->config = $this->createMock(Config::class);
-		$this->config->method('getSIPSharedSecret')->willReturn(self::SIP_BRIDGE_SECRET);
+		$this->appConfig = $this->createMock(IAppConfig::class);
+		$this->appConfig->setAppValueString(Config::SIP_BRIDGE_SHARED_SECRET, self::SIP_BRIDGE_SECRET);
 		$this->userId = null;
 		$this->recreateSignalingController();
 	}
@@ -1510,12 +1642,20 @@ class SignalingControllerTest extends TestCase {
 
 	public function testGetSettingsSIPBridgeValidNoToken(): void {
 		$this->config = $this->createMock(Config::class);
-		$this->config->method('getSIPSharedSecret')->willReturn(self::SIP_BRIDGE_SECRET);
+		$this->appConfig = $this->createMock(IAppConfig::class);
 		$this->config->method('getStunServers')->willReturn([]);
 		$this->config->method('getTurnSettings')->willReturn([]);
 		$this->config->method('getSignalingMode')->willReturn(Config::SIGNALING_INTERNAL);
 		$this->config->method('getHideSignalingWarning')->willReturn(false);
-		$this->config->method('isSIPConfigured')->willReturn(false);
+
+		// when Config::SIP_BRIDGE_DIALIN_INFO is empty, SIP is not configured
+		$this->appConfig
+			->method('getAppValueString')
+			->willReturnCallback(fn (string $key): string => match ($key) {
+				Config::SIP_BRIDGE_DIALIN_INFO => '',
+				Config::SIP_BRIDGE_SHARED_SECRET => self::SIP_BRIDGE_SECRET,
+			});
+
 		$this->userId = null;
 		$this->recreateSignalingController();
 

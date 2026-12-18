@@ -109,7 +109,6 @@ class BackendNotifierTest extends TestCase {
 		$dbConnection = \OCP\Server::get(IDBConnection::class);
 		$this->manager = new Manager(
 			$dbConnection,
-			$config,
 			$this->config,
 			$this->appConfig,
 			\OCP\Server::get(IAppManager::class),
@@ -129,8 +128,6 @@ class BackendNotifierTest extends TestCase {
 	}
 
 	public function tearDown(): void {
-		$config = \OCP\Server::get(IConfig::class);
-		$config->deleteAppValue('spreed', 'recording_servers');
 		parent::tearDown();
 	}
 

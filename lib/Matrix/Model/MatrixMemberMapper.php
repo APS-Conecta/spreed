@@ -8,9 +8,7 @@ declare(strict_types=1);
 
 namespace OCA\Talk\Matrix\Model;
 
-use OCA\Talk\Matrix\Client\Model\Member;
 use OCP\AppFramework\Db\QBMapper;
-use OCP\DB\QueryBuilder\IQueryBuilder;
 use OCP\IDBConnection;
 
 /**
@@ -44,21 +42,13 @@ class MatrixMemberMapper extends QBMapper {
 		return $this->findEntities($qb);
 	}
 
-	/**
-	 * Whether a member with a linked account is still in the room or invited to it
-	 */
-	public function hasLinkedMembers(string $matrixRoomId): bool {
+	public function setMembership(string $matrixRoomId, string $mxid, string $membership): void {
 		$qb = $this->db->getQueryBuilder();
-		$qb->select('id')
-			->from($this->getTableName())
+		$qb->update($this->getTableName())
+			->set('membership', $qb->createNamedParameter($membership))
 			->where($qb->expr()->eq('matrix_room_id', $qb->createNamedParameter($matrixRoomId)))
-			->andWhere($qb->expr()->isNotNull('account_id'))
-			->andWhere($qb->expr()->in('membership', $qb->createNamedParameter([Member::JOIN, Member::INVITE], IQueryBuilder::PARAM_STR_ARRAY)))
-			->setMaxResults(1);
-		$result = $qb->executeQuery();
-		$found = $result->fetchOne() !== false;
-		$result->closeCursor();
-		return $found;
+			->andWhere($qb->expr()->eq('mxid', $qb->createNamedParameter($mxid)));
+		$qb->executeStatement();
 	}
 
 	public function deleteForRoom(string $matrixRoomId): void {

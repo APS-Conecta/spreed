@@ -73,7 +73,8 @@ class TalkWidget implements IAPIWidget, IIconWidget, IButtonWidget, IOptionWidge
 	 */
 	#[\Override]
 	public function getTitle(): string {
-		return $this->l10n->t('Talk mentions');
+		// TRANSLATORS Unread @-mentions and unread messages in conversations marked as "Important conversation", so "important" refers to these conversations
+		return $this->l10n->t('Mentions & important');
 	}
 
 	/**
@@ -169,13 +170,12 @@ class TalkWidget implements IAPIWidget, IIconWidget, IButtonWidget, IOptionWidge
 			}
 
 			if (($room->isFederatedConversation() && $attendee->getLastMentionMessage())
-				|| (!$room->isFederatedConversation() && $attendee->getLastMentionMessage() > $attendee->getLastReadMessage())) {
+				|| (!$room->isFederatedConversation() && $this->hasUnreadMention($attendee))) {
 				return true;
 			}
 
-			return ($room->getType() === Room::TYPE_ONE_TO_ONE || $room->getType() === Room::TYPE_ONE_TO_ONE_FORMER)
-				&& $room->getLastMessageId() > $attendee->getLastReadMessage()
-				&& $this->chatManager->getUnreadCount($room, $attendee->getLastReadMessage()) > 0;
+			return ($room->getType() === Room::TYPE_ONE_TO_ONE || $room->getType() === Room::TYPE_ONE_TO_ONE_FORMER || $attendee->isImportant())
+				&& $this->hasUnreadMessages($room, $attendee);
 		});
 
 		uasort($rooms, $this->sortRooms(...));
@@ -226,21 +226,16 @@ class TalkWidget implements IAPIWidget, IIconWidget, IButtonWidget, IOptionWidge
 			}
 
 			if (($room->isFederatedConversation() && $attendee->getLastMentionMessage())
-				|| (!$room->isFederatedConversation() && $attendee->getLastMentionMessage() > $attendee->getLastReadMessage())) {
+				|| (!$room->isFederatedConversation() && $this->hasUnreadMention($attendee))) {
 				// Really mentioned
 				$mentions[] = $room;
 				continue;
 			}
 
-			if (($room->getType() === Room::TYPE_ONE_TO_ONE || $room->getType() === Room::TYPE_ONE_TO_ONE_FORMER)
-				&& $room->getLastMessageId() > $attendee->getLastReadMessage()) {
-				// If there are "unread" messages in one-to-one or former one-to-one
-				// we check if they are actual messages or system messages not
-				// considered by the read-marker
-				if ($this->chatManager->getUnreadCount($room, $attendee->getLastReadMessage()) > 0) {
-					// Unread message in one-to-one are considered "mentions"
-					$mentions[] = $room;
-				}
+			if (($room->getType() === Room::TYPE_ONE_TO_ONE || $room->getType() === Room::TYPE_ONE_TO_ONE_FORMER || $attendee->isImportant())
+				&& $this->hasUnreadMessages($room, $attendee)) {
+				// Unread messages in one-to-one and important conversations are considered "mentions"
+				$mentions[] = $room;
 			}
 		}
 
@@ -260,7 +255,7 @@ class TalkWidget implements IAPIWidget, IIconWidget, IButtonWidget, IOptionWidge
 		return new WidgetItems(
 			$result,
 			empty($result) ? $this->l10n->t('Say hi to your friends and colleagues!') : '',
-			empty($mentions) ? $this->l10n->t('No unread mentions') : '',
+			empty($mentions) ? $this->l10n->t('No unread mentions or messages in important conversations') : '',
 		);
 	}
 
@@ -290,7 +285,7 @@ class TalkWidget implements IAPIWidget, IIconWidget, IButtonWidget, IOptionWidge
 			}
 		} elseif ($room->getLastMessageId() && $room->getLastMessage() && !$room->isFederatedConversation()) {
 			$comment = $room->getLastMessage();
-			if ($attendee->getLastMentionMessage() > $attendee->getLastReadMessage()) {
+			if ($this->hasUnreadMention($attendee)) {
 				// Last mention is unread, show that instead
 				try {
 					$comment = $this->chatManager->getComment($room, (string)$attendee->getLastMentionMessage());
@@ -332,6 +327,25 @@ class TalkWidget implements IAPIWidget, IIconWidget, IButtonWidget, IOptionWidge
 		}
 
 		return str_replace($placeholders, $replacements, $message->getMessage());
+	}
+
+	/**
+	 * last_mention_message is 0 when there is no mention, while last_read_message
+	 * can be negative ({@see ChatManager::UNREAD_FIRST_MESSAGE}, {@see ChatManager::UNREAD_MIGRATION}).
+	 */
+	protected function hasUnreadMessages(Room $room, Attendee $attendee): bool {
+		if ($room->isFederatedConversation()) {
+			return $attendee->getUnreadMessages() > 0;
+		}
+
+		// System messages are not considered by the read marker, so check for actual messages
+		return $room->getLastMessageId() > $attendee->getLastReadMessage()
+			&& $this->chatManager->getUnreadCount($room, $attendee->getLastReadMessage()) > 0;
+	}
+
+	protected function hasUnreadMention(Attendee $attendee): bool {
+		$lastMention = $attendee->getLastMentionMessage();
+		return $lastMention > 0 && $lastMention > $attendee->getLastReadMessage();
 	}
 
 	protected function sortRooms(Room $roomA, Room $roomB): int {

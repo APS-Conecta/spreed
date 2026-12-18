@@ -17,8 +17,9 @@
 								v-model:value="searchText"
 								v-model:isFocused="isFocused"
 								:placeholderText="t('spreed', 'Search in app')"
-								:listRef="[scroller, searchResultsPossibleConversations]"
+								:listRef="[scroller, searchResults, searchResultsPossibleConversations]"
 								@input="debounceFetchSearchResults"
+								@focus="handleSearchFocus"
 								@abortSearch="abortSearch" />
 						</div>
 
@@ -44,7 +45,8 @@
 									<template #icon>
 										<IconAt :size="20" />
 									</template>
-									{{ t('spreed', 'Unread mentions') }}
+									<!-- TRANSLATORS Unread @-mentions and unread messages in conversations marked as "Important conversation", so "important" refers to these conversations -->
+									{{ t('spreed', 'Mentions & important') }}
 								</NcActionButton>
 
 								<NcActionButton
@@ -172,16 +174,6 @@
 								</NcActionButton>
 
 								<NcActionButton
-									v-if="isMatrixEnabled"
-									closeAfterClick
-									@click="showMatrixRoomDialog = true">
-									<template #icon>
-										<IconPlus :size="20" />
-									</template>
-									{{ t('spreed', 'Create or join a Matrix room') }}
-								</NcActionButton>
-
-								<NcActionButton
 									v-if="canNoteToSelf && !hasNoteToSelf"
 									closeAfterClick
 									@click="restoreNoteToSelfConversation">
@@ -198,6 +190,19 @@
 										<IconFormatListBulleted :size="20" />
 									</template>
 									{{ t('spreed', 'Join open conversations') }}
+								</NcActionButton>
+
+								<!-- Conversations outside this Nextcloud -->
+								<NcActionSeparator v-if="hasExternalConversationActions" />
+
+								<NcActionButton
+									v-if="isMatrixEnabled"
+									closeAfterClick
+									@click="showMatrixRoomDialog = true">
+									<template #icon>
+										<NcIconSvgWrapper :svg="IconMatrix" :size="20" />
+									</template>
+									{{ t('spreed', 'Create or join a Matrix room') }}
 								</NcActionButton>
 
 								<NcActionButton
@@ -227,7 +232,7 @@
 						<MatrixRoomDialog v-if="showMatrixRoomDialog" @close="showMatrixRoomDialog = false" />
 
 						<!-- New Conversation dialog -->
-						<NewConversationDialog ref="newConversationDialog" :canModerateSipDialOut="canModerateSipDialOut" />
+						<NewConversationDialog ref="newConversationDialog" :canModerateSipDialOut />
 
 						<!-- New phone (SIP dial-out) dialog -->
 						<CallPhoneDialog v-if="canModerateSipDialOut" ref="callPhoneDialog" />
@@ -315,6 +320,7 @@
 								|| showThreadsList && t('spreed', 'Threads')
 								|| t('spreed', 'Conversations')
 						}}
+						<IconArchiveOutline v-if="showArchived" :size="20" />
 					</div>
 				</div>
 			</div>
@@ -322,7 +328,7 @@
 
 		<template #list>
 			<!-- Conversations List -->
-			<template v-if="!isSearching">
+			<template v-if="!showSearchResults">
 				<NcEmptyContent
 					v-if="showEmptyContent"
 					:name="emptyContentLabel"
@@ -349,7 +355,7 @@
 						<ThreadItem
 							v-for="thread of followedThreads"
 							:key="`thread_${thread.thread.id}`"
-							:thread="thread" />
+							:thread />
 					</ul>
 					<div v-if="!allFollowedThreadsReceived" class="navigation-buttons-container">
 						<LeftSidebarButton
@@ -366,7 +372,7 @@
 					v-else
 					v-show="sortedConversationsList.length > 0"
 					ref="scroller"
-					:token="token"
+					:token
 					:listAriaLabelledBy="LIST_HEADING_ID"
 					:conversations="sortedConversationsList"
 					:loading="!conversationsInitialised"
@@ -379,7 +385,8 @@
 					class="unread-mention-button"
 					variant="primary"
 					@click="scrollBottomUnread">
-					{{ t('spreed', 'Unread mentions') }}
+					<!-- TRANSLATORS Unread @-mentions and unread messages in conversations marked as "Important conversation", so "important" refers to these conversations -->
+					{{ t('spreed', 'Mentions & important') }}
 				</NcButton>
 			</template>
 
@@ -388,13 +395,15 @@
 				v-else
 				ref="searchResults"
 				class="scroller"
-				:searchText="searchText"
-				:searchResultsLoading="searchResultsLoading"
-				:searchFilters="searchFilters"
-				:conversationsList="conversationsList"
+				tabindex="-1"
+				:searchText
+				:searchResultsLoading
+				:searchFilters
+				:conversationsList="isSearching ? conversationsList : filteredConversationsList"
 				:searchResults="searchResultsPossibleConversations"
-				:searchResultsMessages="searchResultsMessages"
-				:searchResultsListedConversations="searchResultsListedConversations"
+				:searchResultsMessages
+				:searchResultsListedConversations
+				@focusout="handleSearchResultsFocusOut"
 				@abortSearch="abortSearch"
 				@createNewConversation="createConversation"
 				@createAndJoinConversation="createAndJoinConversation" />
@@ -446,6 +455,7 @@ import NcButton from '@nextcloud/vue/components/NcButton'
 import NcChip from '@nextcloud/vue/components/NcChip'
 import NcCounterBubble from '@nextcloud/vue/components/NcCounterBubble'
 import NcEmptyContent from '@nextcloud/vue/components/NcEmptyContent'
+import NcIconSvgWrapper from '@nextcloud/vue/components/NcIconSvgWrapper'
 import IconAccountMultipleOutline from 'vue-material-design-icons/AccountMultipleOutline.vue'
 import IconAccountMultiplePlusOutline from 'vue-material-design-icons/AccountMultiplePlusOutline.vue'
 import IconAccountOutline from 'vue-material-design-icons/AccountOutline.vue'
@@ -479,6 +489,7 @@ import LeftSidebarButton from './LeftSidebarButton.vue'
 import MatrixRoomDialog from './MatrixRoomDialog.vue'
 import OpenConversationsList from './OpenConversationsList/OpenConversationsList.vue'
 import SearchConversationsResults from './SearchConversationsResults/SearchConversationsResults.vue'
+import IconMatrix from '../../../img/icon-matrix.svg?raw'
 import { useArrowNavigation } from '../../composables/useArrowNavigation.js'
 import { useGetToken } from '../../composables/useGetToken.ts'
 import { ATTENDEE, CONVERSATION, SIGNALING } from '../../constants.ts'
@@ -505,6 +516,7 @@ import {
 	filterConversation,
 	hasCall,
 	hasUnreadMentions,
+	hasUnreadMentionsOrImportant,
 	shouldIncludeArchived,
 	sortConversationsList,
 } from '../../utils/conversation.ts'
@@ -527,7 +539,8 @@ const supportTags = hasTalkFeature('local', 'conversation-tags')
 const HOME_BUTTON_LABEL = t('spreed', 'Home')
 const FILTER_LABELS = {
 	unread: t('spreed', 'Unread'),
-	mentions: t('spreed', 'Mentions'),
+	// TRANSLATORS Unread @-mentions and unread messages in conversations marked as "Important conversation", so "important" refers to these conversations
+	mentions: t('spreed', 'Mentions & important'),
 	events: t('spreed', 'Meetings'),
 	default: '',
 }
@@ -574,6 +587,7 @@ export default {
 		NcActionCaption,
 		NcActionSeparator,
 		NcEmptyContent,
+		NcIconSvgWrapper,
 		TransitionWrapper,
 		ConversationsListVirtual,
 		SearchConversationsResults,
@@ -606,6 +620,7 @@ export default {
 		const leftSidebar = ref(null)
 		const searchBox = ref(null)
 		const scroller = ref(null)
+		const searchResults = ref(null)
 
 		const showArchived = ref(false)
 		const showThreadsList = ref(false)
@@ -632,6 +647,7 @@ export default {
 		} = useSearchConversationsResults()
 
 		return {
+			IconMatrix,
 			token: useGetToken(),
 			initializeNavigation,
 			resetNavigation,
@@ -639,6 +655,7 @@ export default {
 			filters,
 			searchBox,
 			scroller,
+			searchResults,
 			federationStore,
 			talkHashStore,
 			isMobile,
@@ -717,7 +734,11 @@ export default {
 		},
 
 		hasUnreadMentionsInList() {
-			return this.sortedConversationsList.filter(hasUnreadMentions).length
+			return this.sortedConversationsList.filter(hasUnreadMentionsOrImportant).length
+		},
+
+		hasExternalConversationActions() {
+			return this.isMatrixEnabled || this.canModerateSipDialOut || this.hintSipDialOut
 		},
 
 		emptyContentLabel() {
@@ -737,7 +758,7 @@ export default {
 				return t('spreed', 'Subscribe to an existing thread or start your own.')
 			}
 			if (this.filters.length === 1 && this.filters[0] === 'mentions') {
-				return t('spreed', 'You have no unread mentions.')
+				return t('spreed', 'You have no unread mentions or messages in important conversations.')
 			} else if (this.filters.length === 1 && this.filters[0] === 'unread') {
 				return t('spreed', 'You have no unread messages.')
 			} else {
@@ -754,8 +775,16 @@ export default {
 				.some((conversation) => hasUnreadMentions(conversation) || hasCall(conversation))
 		},
 
+		showRecentConversations() {
+			return this.isFocused && !this.showArchived && !this.showThreadsList
+		},
+
+		showSearchResults() {
+			return this.isSearching || this.showRecentConversations
+		},
+
 		filteredConversationsList() {
-			if (this.isFocused) {
+			if (this.showRecentConversations) {
 				return this.conversationsList.filter((conversation) => shouldIncludeArchived(conversation, this.showArchived))
 			}
 
@@ -832,6 +861,12 @@ export default {
 
 		hasUnreadMentionsInList() {
 			this.debounceHandleScroll()
+		},
+
+		showSearchResults(value) {
+			if (!value) {
+				this.resetNavigation()
+			}
 		},
 	},
 
@@ -912,6 +947,7 @@ export default {
 		EventBus.off('new-conversation-dialog:show', this.showModalNewConversation)
 		EventBus.off('open-conversations-list:show', this.showModalListConversations)
 		EventBus.off('call-phone-dialog:show', this.showModalCallPhoneDialog)
+		document.removeEventListener('click', this.handleClickAfterFocusOut, { capture: true })
 
 		if (this.refreshTimer) {
 			clearInterval(this.refreshTimer)
@@ -1069,6 +1105,35 @@ export default {
 			this.searchText = ''
 			this.isFocused = false
 			this.abortSearchRequests()
+		},
+
+		handleSearchFocus() {
+			if (!this.showRecentConversations) {
+				return
+			}
+			this.tokenStore.refreshRecentTokens()
+			this.$nextTick(() => this.initializeNavigation())
+		},
+
+		handleSearchResultsFocusOut(event) {
+			if (event.relatedTarget) {
+				this.leaveRecentConversations(event.relatedTarget)
+			} else {
+				// Non-focusable element was clicked, check its target after the click
+				document.addEventListener('click', this.handleClickAfterFocusOut, { capture: true, once: true })
+			}
+		},
+
+		handleClickAfterFocusOut(event) {
+			this.leaveRecentConversations(event.target)
+		},
+
+		leaveRecentConversations(target) {
+			// Ignore popovers and dialogs, which are rendered outside the app root
+			if (!this.isSearching && this.$root.$el.contains(target)
+				&& !this.searchBox.$el.contains(target) && !this.searchResults.$el.contains(target)) {
+				this.isFocused = false
+			}
 		},
 
 		showSettings() {
@@ -1294,6 +1359,7 @@ export default {
 .navigation-caption {
 	display: flex;
 	align-items: center;
+	gap: var(--default-grid-baseline);
 	padding-inline: var(--default-grid-baseline);
 	height: var(--default-clickable-area);
 	font-weight: bold;

@@ -208,6 +208,8 @@ namespace OCA\Talk;
  *     threadId?: int,
  *     // Set when a thread is created with this message. If missing, no thread creation is associated with this message
  *     threadTitle?: string,
+ *     // Role of the author at the time of posting. If missing, the author was a regular participant, the conversation has no ranks or the message predates it
+ *     actorRole?: 'owner'|'moderator',
  *     // Set only when a message in a convo is private replied on a 1-1 room. Represents the parent message id
  *     replyToMessageId?: int,
  *     // Set only when a message in a convo is private replied on a 1-1 room. Represents the parent message's group conversation token.
@@ -338,6 +340,45 @@ namespace OCA\Talk;
  *     baseUrl: string,
  *     enabled: bool,
  *     specVersions: list<string>,
+ * }
+ *
+ * @psalm-type TalkMatrixIdentityProvider = array{
+ *     // Id of the identity provider on the homeserver, e.g. `oidc-github`
+ *     id: string,
+ *     // Name shown to users
+ *     name: string,
+ * }
+ *
+ * @psalm-type TalkMatrixLinkHomeserver = TalkMatrixHomeserver&array{
+ *     // Whether the homeserver offers a password login
+ *     passwordLogin: bool,
+ *     // Whether the homeserver offers single sign-on
+ *     ssoLogin: bool,
+ *     // Identity providers of the single sign-on, empty when the homeserver does not list them
+ *     ssoProviders: list<TalkMatrixIdentityProvider>,
+ * }
+ *
+ * @psalm-type TalkMatrixDirectoryRoom = array{
+ *     // Matrix room id, e.g. `!abc:example.org`
+ *     roomId: string,
+ *     // Canonical alias, e.g. `#room:example.org`, empty when the room has none
+ *     alias: string,
+ *     // Empty when the room has no name
+ *     name: string,
+ *     topic: string,
+ *     // Number of joined members
+ *     members: non-negative-int,
+ *     // Join rule of the room, e.g. `public` or `knock`; rooms that are not `public` need an invite
+ *     joinRule: string,
+ *     // Token of the conversation when the room is already mirrored for the user, null otherwise
+ *     token: ?string,
+ * }
+ *
+ * @psalm-type TalkMatrixDirectoryUser = array{
+ *     // Full Matrix user id, e.g. `@alice:example.org`
+ *     mxid: string,
+ *     // Empty when the user has no display name
+ *     displayName: string,
  * }
  *
  * @psalm-type TalkFederationInvite = array{
@@ -566,6 +607,8 @@ namespace OCA\Talk;
  *     lobbyState: int,
  *     // Timestamp when the lobby will be automatically disabled (only available with `webinary-lobby` capability)
  *     lobbyTimer: int,
+ *     // Server name of the Matrix room (only available for conversations synced with a Matrix room)
+ *     matrixServer?: string,
  *     // Whether all participants can mention using `@all` or only moderators (see [constants list](https://nextcloud-talk.readthedocs.io/en/latest/constants#mention-permissions)) (only available with `mention-permissions` capability)
  *     mentionPermissions: 0|1,
  *     // The message expiration time in seconds in this chat. Zero if disabled. (only available with `message-expiration` capability)
@@ -630,6 +673,10 @@ namespace OCA\Talk;
  *     hasScheduledMessages: int,
  *     // Bit-flag of enabled attributes of this conversation (only available with capability: `conversation-attributes`). See [attributes list](https://nextcloud-talk.readthedocs.io/en/latest/constants/#conversation-attributes) for details
  *     attributes: int,
+ *     // Required capability: `mute-conversations`. Timestamp until the conversation is muted, i.e. not receiving chat notifications
+ *     muteUntil: int,
+ *     // Required capability: `config => attachments => guest-uploads`. Whether participants without storage can upload files into the storage of a moderator
+ *     guestUploads: bool,
  * }
  *
  * @psalm-type TalkDashboardEventAttachment = array{
@@ -722,6 +769,10 @@ namespace OCA\Talk;
  *     server: string,
  *     // URL of the Nextcloud server for federation
  *     nextcloudServer: string,
+ *     // Authentication parameters for the federation join request
+ *     joinAuthParams?: array{
+ *         token: string,
+ *     },
  *     // Authentication parameters for the hello request
  *     helloAuthParams: array{
  *         token: string,
@@ -805,6 +856,12 @@ namespace OCA\Talk;
  *             folder?: string,
  *             // Whether per-conversation subfolders are used for attachments
  *             'conversation-subfolders': bool,
+ *             // Whether shared files are editable by default
+ *             'default-allow-edit': bool,
+ *             // Whether images are uploaded in original quality by default
+ *             'default-original-quality': bool,
+ *             // Whether moderators can let participants without storage upload files
+ *             'guest-uploads': bool,
  *         },
  *         call: array{
  *             // Whether calls are enabled
@@ -871,6 +928,10 @@ namespace OCA\Talk;
  *             style: 'split'|'unified',
  *             // Whether Matterbridge is enabled
  *             matterbridge-enabled: bool,
+ *             // Whether mobile clients should preload the chat messages of conversations
+ *             mobile-preload-chat: bool,
+ *             // Whether moderators can edit chat messages of other participants
+ *             moderators-edit-messages: bool,
  *         },
  *         conversations: array{
  *             // Whether the user can create conversations

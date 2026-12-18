@@ -10,9 +10,11 @@ namespace OCA\Talk\Controller;
 
 use OCA\Talk\Config;
 use OCA\Talk\Matrix\Client\Crypto\CryptoException;
+use OCA\Talk\Matrix\Client\Crypto\Verification\Emoji;
 use OCA\Talk\Matrix\Client\Crypto\Verification\SasVerification;
 use OCA\Talk\Matrix\Client\Exception\ForbiddenException;
 use OCA\Talk\Matrix\Client\Exception\MatrixException;
+use OCA\Talk\Matrix\Client\Exception\RateLimitedException;
 use OCA\Talk\Matrix\Client\Exception\TransportException;
 use OCA\Talk\Matrix\Model\Account;
 use OCA\Talk\Matrix\Model\Homeserver;
@@ -33,10 +35,11 @@ use OCP\AppFramework\OCSController;
 use OCP\IRequest;
 use OCP\IUser;
 use OCP\IUserSession;
+use OCP\L10N\IFactory;
 
 /**
  * @psalm-import-type TalkMatrixAccount from \OCA\Talk\ResponseDefinitions
- * @psalm-import-type TalkMatrixHomeserver from \OCA\Talk\ResponseDefinitions
+ * @psalm-import-type TalkMatrixLinkHomeserver from \OCA\Talk\ResponseDefinitions
  * @psalm-import-type TalkMatrixVerification from \OCA\Talk\ResponseDefinitions
  */
 class MatrixAccountController extends OCSController {
@@ -56,6 +59,7 @@ class MatrixAccountController extends OCSController {
 		private readonly VerificationService $verificationService,
 		private readonly SyncService $syncService,
 		private readonly RoomSyncService $roomSyncService,
+		private readonly IFactory $l10nFactory,
 	) {
 		parent::__construct($appName, $request);
 	}
@@ -66,7 +70,9 @@ class MatrixAccountController extends OCSController {
 	 * The access token of the linked account is checked with the homeserver,
 	 * the result is reused for 5 minutes.
 	 *
-	 * @return DataResponse<Http::STATUS_OK, array{canLink: bool, account: ?TalkMatrixAccount, connected: bool, homeservers: list<TalkMatrixHomeserver>}, array{}>
+	 * The login types of the homeservers are reused for an hour.
+	 *
+	 * @return DataResponse<Http::STATUS_OK, array{canLink: bool, account: ?TalkMatrixAccount, connected: bool, homeservers: list<TalkMatrixLinkHomeserver>}, array{}>
 	 *
 	 * 200: Account information returned
 	 */
@@ -79,7 +85,7 @@ class MatrixAccountController extends OCSController {
 		$homeservers = [];
 		if ($canLink) {
 			$homeservers = array_values(array_map(
-				static fn (Homeserver $homeserver): array => $homeserver->jsonSerialize(),
+				fn (Homeserver $homeserver): array => $this->formatLinkHomeserver($homeserver),
 				array_filter($this->homeserverService->getAll(), static fn (Homeserver $homeserver): bool => $homeserver->getEnabled()),
 			));
 		}
@@ -93,6 +99,18 @@ class MatrixAccountController extends OCSController {
 			'connected' => $connected,
 			'homeservers' => $homeservers,
 		]);
+	}
+
+	/**
+	 * @return TalkMatrixLinkHomeserver
+	 */
+	private function formatLinkHomeserver(Homeserver $homeserver): array {
+		$flows = $this->homeserverService->getLoginFlows($homeserver);
+		return $homeserver->jsonSerialize() + [
+			'passwordLogin' => $flows['password'],
+			'ssoLogin' => $flows['sso'],
+			'ssoProviders' => $flows['identityProviders'],
+		];
 	}
 
 	/**
@@ -123,12 +141,13 @@ class MatrixAccountController extends OCSController {
 	 * @param string $homeserverId Id of the homeserver
 	 * @param string $user Matrix localpart or full user id
 	 * @param string $password Matrix password
-	 * @return DataResponse<Http::STATUS_CREATED, TalkMatrixAccount, array{}>|DataResponse<Http::STATUS_BAD_REQUEST|Http::STATUS_FORBIDDEN|Http::STATUS_UNAUTHORIZED|Http::STATUS_BAD_GATEWAY, array{error: string}, array{}>
+	 * @return DataResponse<Http::STATUS_CREATED, TalkMatrixAccount, array{}>|DataResponse<Http::STATUS_BAD_REQUEST|Http::STATUS_FORBIDDEN|Http::STATUS_UNAUTHORIZED|Http::STATUS_BAD_GATEWAY, array{error: string}, array{}>|DataResponse<Http::STATUS_TOO_MANY_REQUESTS, array{error: 'ratelimited', retryAfter: ?int}, array{}>
 	 *
 	 * 201: Account linked
 	 * 400: Invalid homeserver or user, account already linked or login rejected by the homeserver
 	 * 401: Wrong credentials
 	 * 403: User is not allowed to link an account
+	 * 429: The homeserver limits the login attempts, `retryAfter` is the number of seconds to wait when the homeserver tells it
 	 * 502: Homeserver unreachable
 	 */
 	#[NoAdminRequired]
@@ -180,13 +199,14 @@ class MatrixAccountController extends OCSController {
 	 * Log in again after the homeserver rejected the access token
 	 *
 	 * @param string $password Matrix password
-	 * @return DataResponse<Http::STATUS_OK, TalkMatrixAccount, array{}>|DataResponse<Http::STATUS_BAD_REQUEST|Http::STATUS_FORBIDDEN|Http::STATUS_UNAUTHORIZED|Http::STATUS_NOT_FOUND|Http::STATUS_BAD_GATEWAY, array{error: string}, array{}>
+	 * @return DataResponse<Http::STATUS_OK, TalkMatrixAccount, array{}>|DataResponse<Http::STATUS_BAD_REQUEST|Http::STATUS_FORBIDDEN|Http::STATUS_UNAUTHORIZED|Http::STATUS_NOT_FOUND|Http::STATUS_BAD_GATEWAY, array{error: string}, array{}>|DataResponse<Http::STATUS_TOO_MANY_REQUESTS, array{error: 'ratelimited', retryAfter: ?int}, array{}>
 	 *
 	 * 200: Logged in again
 	 * 400: Homeserver is not available anymore, the login belongs to another Matrix user or was rejected by the homeserver
 	 * 401: Wrong credentials
 	 * 403: User is not allowed to link an account
 	 * 404: No linked account
+	 * 429: The homeserver limits the login attempts, `retryAfter` is the number of seconds to wait when the homeserver tells it
 	 * 502: Homeserver unreachable
 	 */
 	#[NoAdminRequired]
@@ -329,7 +349,7 @@ class MatrixAccountController extends OCSController {
 		}
 		if ($verification->state === SasVerification::STATE_DONE) {
 			// Their mac had already arrived, confirming finished the verification right away
-			$this->cryptoService->forgetVerified($account);
+			$this->cryptoService->onVerificationDone($account);
 		}
 		return new DataResponse($this->formatVerification($verification));
 	}
@@ -411,15 +431,18 @@ class MatrixAccountController extends OCSController {
 		$showEmoji = in_array($verification->state, [SasVerification::STATE_KEYS_EXCHANGED, SasVerification::STATE_MAC_SENT], true);
 		return [
 			'state' => $verification->state,
-			'emoji' => $showEmoji ? $verification->emoji() : [],
+			'emoji' => $showEmoji ? Emoji::translate($verification->emoji(), $this->l10nFactory->getUserLanguage($this->userSession->getUser()), $this->l10nFactory->getUserLanguage(null)) : [],
 			'reason' => $verification->cancelReason,
 		];
 	}
 
 	/**
-	 * @return DataResponse<Http::STATUS_BAD_REQUEST|Http::STATUS_UNAUTHORIZED|Http::STATUS_BAD_GATEWAY, array{error: string}, array{}>
+	 * @return DataResponse<Http::STATUS_BAD_REQUEST|Http::STATUS_UNAUTHORIZED|Http::STATUS_BAD_GATEWAY, array{error: string}, array{}>|DataResponse<Http::STATUS_TOO_MANY_REQUESTS, array{error: 'ratelimited', retryAfter: ?int}, array{}>
 	 */
 	private function loginErrorResponse(MatrixException $e): DataResponse {
+		if ($e instanceof RateLimitedException) {
+			return new DataResponse(['error' => 'ratelimited', 'retryAfter' => $e->getRetryAfterSeconds()], Http::STATUS_TOO_MANY_REQUESTS);
+		}
 		if ($e instanceof ForbiddenException) {
 			$response = new DataResponse(['error' => 'credentials'], Http::STATUS_UNAUTHORIZED);
 			$response->throttle(['action' => 'matrixLink']);

@@ -17,7 +17,7 @@
 		}"
 		v-bind="filePreviewBinding"
 		@click.exact="handleClick"
-		@keydown.enter="handleClick">
+		@keydown.enter.self="handleClick">
 		<span
 			:title="sanitizedFileName"
 			class="image-container"
@@ -63,6 +63,9 @@
 						:class="{ 'file-preview__progress--pending': !uploadProgress }"
 						type="circular"
 						:value="uploadProgress || 30" />
+					<span v-if="canViewStaged" class="staged-preview-button">
+						<IconEyeOutline :size="20" fillColor="#ffffff" />
+					</span>
 					<span
 						v-if="fileSizeLabel"
 						class="file-preview__size"
@@ -89,7 +92,7 @@
 			variant="secondary"
 			size="small"
 			:aria-label="removeAriaLabel"
-			@click.stop.prevent="handleClick">
+			@click.stop.prevent="$emit('removeFile', file.id)">
 			<template #icon>
 				<IconClose :size="20" />
 			</template>
@@ -119,14 +122,15 @@ import IconEyeOutline from 'vue-material-design-icons/EyeOutline.vue'
 import IconPlayCircleOutline from 'vue-material-design-icons/PlayCircleOutline.vue'
 import TransitionWrapper from '../../../../UIShared/TransitionWrapper.vue'
 import AudioPlayer from './AudioPlayer.vue'
-import { useViewer } from '../../../../../composables/useViewer.js'
+import { canViewStagedFile, useStagedFileViewer } from '../../../../../composables/useStagedFileViewer.ts'
+import { getFileEtag, useViewer } from '../../../../../composables/useViewer.ts'
 import { SHARED_ITEM } from '../../../../../constants.ts'
 import { getTalkConfig } from '../../../../../services/CapabilitiesManager.ts'
 import { useActorStore } from '../../../../../stores/actor.ts'
 import { useSharedItemsStore } from '../../../../../stores/sharedItems.ts'
 import { useUploadStore } from '../../../../../stores/upload.ts'
 import { isClassifiedConversation } from '../../../../../utils/conversation.ts'
-import { generatePreviewUrl, generatePublicShareDownloadUrl, generatePublicSharePreviewUrl } from '../../../../../utils/davUtils.ts'
+import { generateFederatedFileViewerUrl, generateMessageFileContentUrl, generateMessageFilePreviewUrl, generatePreviewUrl, generatePublicShareDownloadUrl, generatePublicSharePreviewUrl, isFederatedShareLink } from '../../../../../utils/davUtils.ts'
 import { getFileExtension, sanitizeFileName } from '../../../../../utils/fileUpload.ts'
 import { canPlayAudio } from '../../../../../utils/sounds.js'
 
@@ -213,11 +217,14 @@ export default {
 	emits: ['removeFile'],
 
 	setup() {
-		const { openViewer } = useViewer('talk')
+		const { openViewer, canOpenInViewer } = useViewer('talk')
+		const { openStagedFileViewer } = useStagedFileViewer()
 		const sharedItemsStore = useSharedItemsStore()
 
 		return {
 			openViewer,
+			canOpenInViewer,
+			openStagedFileViewer,
 			sharedItemsStore,
 			actorStore: useActorStore(),
 			uploadStore: useUploadStore(),
@@ -269,7 +276,8 @@ export default {
 		},
 
 		fileMetaLabel() {
-			const size = parseInt(this.file.size, 10)
+			// Uploading files carry no size parameter, take it from the File object
+			const size = parseInt(this.file.size, 10) || this.file.file?.size
 			const sizeLabel = size ? formatFileSize(size, true) : ''
 			return [this.fileExtension.slice(1).toUpperCase(), sizeLabel].filter(Boolean).join(' · ')
 		},
@@ -279,7 +287,7 @@ export default {
 				return ''
 			}
 
-			const size = this.uploadStore.skipCompression
+			const size = this.uploadStore.originalQuality
 				? this.uploadFile.totalSize
 				: this.uploadStore.compressedFileSizes[this.referenceId] ?? this.uploadFile.totalSize
 			return size ? formatFileSize(size, true) : ''
@@ -306,6 +314,7 @@ export default {
 					path: this.file.path,
 					link: this.file.link,
 					localUrl: this.fallbackLocalUrl,
+					token: this.token,
 					messageId: Number(this.messageId),
 					showFileName: this.shouldShowFileDetail && !this.isVoiceMessage,
 				}
@@ -313,7 +322,7 @@ export default {
 				return
 			}
 			return {
-				href: this.file.link,
+				href: this.openLink,
 				target: '_blank',
 				rel: 'noopener noreferrer',
 			}
@@ -448,9 +457,21 @@ export default {
 			return this.previewImageUrl
 		},
 
+		isFederatedFile() {
+			return isFederatedShareLink(this.file.link)
+		},
+
+		openLink() {
+			return this.isFederatedFile
+				? generateFederatedFileViewerUrl(this.file.link, this.file.id, this.file.path)
+				: this.file.link
+		},
+
 		directImageUrl() {
 			// return direct image
-			if (this.actorStore.userId === null) {
+			if (this.isFederatedFile) {
+				return generateMessageFileContentUrl(this.token, this.messageId)
+			} else if (this.actorStore.userId === null) {
 				// guest mode, use public link download URL
 				return generatePublicShareDownloadUrl(this.file.link, this.file.path)
 			} else {
@@ -462,15 +483,26 @@ export default {
 		previewImageUrl() {
 			// use preview provider URL to render a smaller preview
 			const previewSize = Math.ceil(384 * window.devicePixelRatio)
-			if (this.actorStore.userId === null) {
-				return generatePublicSharePreviewUrl(this.file.link, this.file.path, { x: -1, y: previewSize })
+			if (this.isFederatedFile) {
+				return generateMessageFilePreviewUrl(this.token, this.messageId, { x: -1, y: previewSize })
+			} else if (this.actorStore.userId === null) {
+				return generatePublicSharePreviewUrl(this.file.link, this.file.path, { x: -1, y: previewSize, etag: getFileEtag(this.file.id, this.file.etag) })
 			} else {
-				return generatePreviewUrl(this.file.id, { x: -1, y: previewSize })
+				return generatePreviewUrl(this.file.id, { x: -1, y: previewSize, etag: getFileEtag(this.file.id, this.file.etag) })
 			}
 		},
 
 		isViewerAvailable() {
-			return OCA.Viewer?.mimetypes?.includes(this.file.mimetype)
+			// Guests have no share link before the message is posted
+			if (this.isTemporaryUpload && (this.hasUploadLink || !this.actorStore.userId)) {
+				return false
+			}
+			// TODO: open federated files in the Viewer, like useStagedFileViewer.ts
+			// The viewer can not open files of a federated host
+			if (this.isFederatedFile) {
+				return false
+			}
+			return this.canOpenInViewer(this.file)
 		},
 
 		isVoiceMessage() {
@@ -522,6 +554,14 @@ export default {
 			return this.uploadStore.getUploadFile(this.file.uploadId, this.file.index)
 		},
 
+		hasUploadLink() {
+			return !!this.uploadStore.uploads[this.file.uploadId]?.uploadLink
+		},
+
+		canViewStaged() {
+			return this.isUploadEditor && !!this.uploadFile && canViewStagedFile(this.uploadFile.file)
+		},
+
 		upload() {
 			return this.uploadManager?.queue.find((item) => item._source.includes(this.uploadFile?.sharePath))
 		},
@@ -533,6 +573,9 @@ export default {
 				case 'successUpload':
 					return 100
 				case 'uploading':
+					if (this.uploadFile.uploadProgress !== undefined) {
+						return this.uploadFile.uploadProgress
+					}
 					return this.upload
 						? this.upload._uploaded / this.upload._size * 100
 						: 100 // file was removed from the upload queue, so considering done
@@ -570,7 +613,8 @@ export default {
 	},
 
 	mounted() {
-		if (this.isTemporaryUpload && !this.isUploadEditor) {
+		// The upload link is not known yet at mount, guests upload through it only
+		if (this.isTemporaryUpload && !this.isUploadEditor && this.actorStore.userId) {
 			this.uploadManager = getUploader()
 		}
 
@@ -608,7 +652,7 @@ export default {
 
 		handleClick(event) {
 			if (this.isUploadEditor) {
-				this.$emit('removeFile', this.file.id)
+				this.openStagedFileViewer(this.file.uploadId, this.referenceId)
 				return
 			}
 
@@ -643,7 +687,7 @@ export default {
 				list = this.viewerList
 			}
 
-			this.openViewer(this.internalAbsolutePath, list, this.file, loadMore)
+			this.openViewer(list, this.file, loadMore)
 		},
 	},
 }
@@ -667,6 +711,10 @@ export default {
 
 		.remove-file {
 			visibility: visible;
+		}
+
+		.image-container .staged-preview-button {
+			opacity: 1;
 		}
 
 		.image-container:has(.file-preview__image.media) {
@@ -756,7 +804,8 @@ export default {
 		border-radius: var(--border-radius);
 
 		// Classified: signal that the hidden preview is clickable (not failed)
-		.classified-preview-button {
+		.classified-preview-button,
+		.staged-preview-button {
 			position: absolute;
 			top: 50%;
 			inset-inline-start: 50%;
@@ -771,6 +820,15 @@ export default {
 			opacity: 0.9;
 			z-index: 1;
 			transition: opacity 250ms ease-in-out;
+		}
+
+		// Staged: shown on hover (always on touch), a click opens the preview
+		.staged-preview-button {
+			opacity: 0;
+
+			@media (hover: none) {
+				opacity: 1;
+			}
 		}
 
 		&:has(.classified-preview-button) {

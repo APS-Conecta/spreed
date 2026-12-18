@@ -672,6 +672,67 @@ class NotifierTest extends TestCase {
 				],
 				$deletedUser = false, $guestName = '',
 			],
+			'named guest reaction' => [
+				$subject = 'reaction', Room::TYPE_PUBLIC,   ['userType' => 'guests', 'userId' => 'random-hash', 'reaction' => '👍'], null, 'Room name',
+				'MyNameIs (guest) reacted with 👍 to your message in conversation Room name',
+				[
+					'{guest} (guest) reacted with {reaction} to your message in conversation {call}',
+					[
+						'call' => ['type' => 'call', 'id' => 1234, 'name' => 'Room name', 'call-type' => 'public', 'icon-url' => 'getAvatarUrl'],
+						'reaction' => ['type' => 'highlight', 'id' => '👍', 'name' => '👍'],
+						'guest' => ['type' => 'guest', 'id' => 'random-hash', 'name' => 'MyNameIs'],
+					]
+				],
+				$deletedUser = false, $guestName = 'MyNameIs',
+			],
+			'federated guest reaction' => [
+				$subject = 'reaction', Room::TYPE_PUBLIC,   ['userType' => 'guests', 'userId' => 'remote-guest-session', 'userDisplayName' => 'Remote Guest', 'reaction' => '👍'], null, 'Room name',
+				'Remote Guest (guest) reacted with 👍 to your message in conversation Room name',
+				[
+					'{guest} (guest) reacted with {reaction} to your message in conversation {call}',
+					[
+						'call' => ['type' => 'call', 'id' => 1234, 'name' => 'Room name', 'call-type' => 'public', 'icon-url' => 'getAvatarUrl'],
+						'reaction' => ['type' => 'highlight', 'id' => '👍', 'name' => '👍'],
+						'guest' => ['type' => 'guest', 'id' => 'remote-guest-session', 'name' => 'Remote Guest'],
+					]
+				],
+				$deletedUser = false, $guestName = null,
+			],
+
+			'matrix user mention' => [
+				$subject = 'mention', Room::TYPE_GROUP,      ['userType' => 'matrix', 'userId' => '@bob:example.org'], null, 'Room name',
+				'Bob mentioned you in conversation Room name',
+				[
+					'{user} mentioned you in conversation {call}',
+					[
+						'user' => ['type' => 'matrix', 'id' => '@bob:example.org', 'name' => 'Bob'],
+						'call' => ['type' => 'call', 'id' => 1234, 'name' => 'Room name', 'call-type' => 'group', 'icon-url' => 'getAvatarUrl'],
+					],
+				],
+			],
+			'former matrix member message' => [
+				$subject = 'chat', Room::TYPE_GROUP,      ['userType' => 'matrix', 'userId' => '@gone:example.org'], null, 'Room name',
+				'@gone:example.org sent a message in conversation Room name',
+				[
+					'{user} sent a message in conversation {call}',
+					[
+						'user' => ['type' => 'matrix', 'id' => '@gone:example.org', 'name' => '@gone:example.org'],
+						'call' => ['type' => 'call', 'id' => 1234, 'name' => 'Room name', 'call-type' => 'group', 'icon-url' => 'getAvatarUrl'],
+					],
+				],
+			],
+			'former matrix member reaction' => [
+				$subject = 'reaction', Room::TYPE_GROUP,   ['userType' => 'matrix', 'userId' => '@gone:example.org', 'userDisplayName' => 'Gone', 'reaction' => '👍'], null, 'Room name',
+				'Gone reacted with 👍 to your message in conversation Room name',
+				[
+					'{user} reacted with {reaction} to your message in conversation {call}',
+					[
+						'user' => ['type' => 'matrix', 'id' => '@gone:example.org', 'name' => 'Gone'],
+						'call' => ['type' => 'call', 'id' => 1234, 'name' => 'Room name', 'call-type' => 'group', 'icon-url' => 'getAvatarUrl'],
+						'reaction' => ['type' => 'highlight', 'id' => '👍', 'name' => '👍'],
+					],
+				],
+			],
 
 			// Push messages
 			'one-to-one push' => [
@@ -876,24 +937,28 @@ class NotifierTest extends TestCase {
 			->with('23')
 			->willReturn($comment);
 
+		$guestParticipant = null;
 		if (is_string($guestName)) {
-			$participant2 = $this->createMock(Participant::class);
-			$this->participantService->method('getParticipantByActor')
-				->with($room, Attendee::ACTOR_GUESTS, 'random-hash')
-				->willReturn($participant2);
+			$guestParticipant = $this->createMock(Participant::class);
 
 			$attendee = Attendee::fromRow([
 				'actor_type' => 'guests',
 				'actor_id' => 'random-hash',
 				'display_name' => $guestName,
 			]);
-			$participant2->method('getAttendee')
+			$guestParticipant->method('getAttendee')
 				->willReturn($attendee);
-		} else {
-			$this->participantService->method('getParticipantByActor')
-				->with($room, Attendee::ACTOR_GUESTS, 'random-hash')
-				->willThrowException(new ParticipantNotFoundException());
 		}
+		$this->participantService->method('getParticipantByActor')
+			->willReturnCallback(static function (Room $room, string $actorType, string $actorId) use ($guestParticipant) {
+				if ($guestParticipant !== null && $actorType === Attendee::ACTOR_GUESTS && $actorId === 'random-hash') {
+					return $guestParticipant;
+				}
+				if ($actorType === Attendee::ACTOR_MATRIX && $actorId === '@bob:example.org') {
+					return new Participant($room, Attendee::fromRow(['actor_type' => Attendee::ACTOR_MATRIX, 'actor_id' => $actorId, 'display_name' => 'Bob']), null);
+				}
+				throw new ParticipantNotFoundException();
+			});
 
 		$chatMessage = $this->createMock(Message::class);
 		$chatMessage->expects($this->atLeastOnce())
@@ -1146,7 +1211,25 @@ class NotifierTest extends TestCase {
 		$this->assertSame($n, $this->notifier->prepare($n, 'de'));
 	}
 
-	public function testPrepareMatrixInvite(): void {
+	public static function dataPrepareMatrixInvite(): array {
+		return [
+			'inviter' => [
+				['inviter' => '@bob:example.org', 'inviterName' => 'Bob', 'roomName' => 'Team'],
+				['type' => 'matrix', 'id' => '@bob:example.org', 'name' => 'Bob'],
+			],
+			'inviter without name' => [
+				['inviter' => '@bob:example.org', 'roomName' => 'Team'],
+				['type' => 'matrix', 'id' => '@bob:example.org', 'name' => '@bob:example.org'],
+			],
+			'unknown inviter' => [
+				['roomName' => 'Team'],
+				['type' => 'highlight', 'id' => 'matrix/', 'name' => ''],
+			],
+		];
+	}
+
+	#[DataProvider('dataPrepareMatrixInvite')]
+	public function testPrepareMatrixInvite(array $subjectParameters, array $inviter): void {
 		/** @var INotification&MockObject $n */
 		$n = $this->createMock(INotification::class);
 		$n->method('getApp')->willReturn('spreed');
@@ -1154,7 +1237,7 @@ class NotifierTest extends TestCase {
 		$n->method('getObjectType')->willReturn('matrix_invite');
 		$n->method('getObjectId')->willReturn('100');
 		$n->method('getSubject')->willReturn('matrix_invite');
-		$n->method('getSubjectParameters')->willReturn(['inviter' => '@bob:example.org', 'inviterName' => 'Bob', 'roomName' => 'Team']);
+		$n->method('getSubjectParameters')->willReturn($subjectParameters);
 
 		$this->userManager->method('get')
 			->with('recipient')
@@ -1185,7 +1268,7 @@ class NotifierTest extends TestCase {
 		$n->expects($this->once())
 			->method('setRichSubject')
 			->with('{user} invited you to the Matrix room {roomName}', [
-				'user' => ['type' => 'highlight', 'id' => 'matrix/@bob:example.org', 'name' => 'Bob'],
+				'user' => $inviter,
 				'roomName' => ['type' => 'highlight', 'id' => 'matrix-room/100', 'name' => 'Team'],
 			])
 			->willReturnSelf();

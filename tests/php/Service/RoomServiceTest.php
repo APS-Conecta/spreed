@@ -19,10 +19,15 @@ use OCA\Talk\Exceptions\RoomProperty\SipConfigurationException;
 use OCA\Talk\Exceptions\RoomProperty\TypeException;
 use OCA\Talk\Manager;
 use OCA\Talk\Model\Attendee;
+use OCA\Talk\Model\Ban;
+use OCA\Talk\Model\BanMapper;
+use OCA\Talk\Model\BotConversation;
+use OCA\Talk\Model\BotConversationMapper;
 use OCA\Talk\Model\BreakoutRoom;
 use OCA\Talk\Participant;
 use OCA\Talk\Room;
 use OCA\Talk\RoomAttributes;
+use OCA\Talk\Service\AvatarService;
 use OCA\Talk\Service\EmojiService;
 use OCA\Talk\Service\ParticipantService;
 use OCA\Talk\Service\RecordingService;
@@ -252,6 +257,29 @@ class RoomServiceTest extends TestCase {
 		$this->service->createConversation(Room::TYPE_PUBLIC, 'a', null, $type, $id);
 	}
 
+	public static function dataCreateConversationInvalidExternalCallObjectId(): array {
+		return [
+			['participant1'],
+			['D4E5F6A7-B8C9-0123-DEFA-123456789012'],
+			['d4e5f6a7b8c90123defa123456789012'],
+			['d4e5f6a7-b8c9-0123-defa-12345678901'],
+			['d4e5f6a7-b8c9-0123-defa-1234567890123'],
+			['g4e5f6a7-b8c9-0123-defa-123456789012'],
+		];
+	}
+
+	#[DataProvider('dataCreateConversationInvalidExternalCallObjectId')]
+	public function testCreateConversationInvalidExternalCallObjectId(string $objectId): void {
+		$this->config->method('getExternalCallService')
+			->willReturn('https://external-service.example.tld/');
+		$this->manager->expects($this->never())
+			->method('createRoom');
+
+		$this->expectException(InvalidArgumentException::class);
+		$this->expectExceptionMessage('object-id');
+		$this->service->createConversation(Room::TYPE_PUBLIC, 'a', null, Room::OBJECT_TYPE_EXTERNAL_CALL, $objectId);
+	}
+
 	public static function dataCreateConversation(): array {
 		return [
 			[Room::TYPE_GROUP, 'Group conversation', 'admin', '', '', ''],
@@ -438,6 +466,8 @@ class RoomServiceTest extends TestCase {
 			'',
 			0,
 			0,
+			0,
+			'',
 		);
 
 		$verificationResult = $service->verifyPassword($room, '1234');
@@ -482,6 +512,8 @@ class RoomServiceTest extends TestCase {
 			'',
 			0,
 			$attributes,
+			0,
+			'',
 		);
 	}
 
@@ -559,6 +591,26 @@ class RoomServiceTest extends TestCase {
 		$this->service->setType($room, Room::TYPE_PUBLIC);
 	}
 
+	public function testMakePublicWithPasswordThrowsForClassifiedRoom(): void {
+		$room = $this->createRoomWithAttributes(RoomAttributes::CLASSIFIED->value, Room::TYPE_GROUP);
+
+		$this->manager->expects($this->never())
+			->method('setPublic');
+
+		$this->expectException(TypeException::class);
+		$this->expectExceptionMessage(TypeException::REASON_CLASSIFIED);
+
+		$this->service->makePublicWithPassword($room, 'secret');
+	}
+
+	public function testSetTypeAllowsSwitchingOneToOneToFormer(): void {
+		$room = $this->createRoomWithAttributes(RoomAttributes::NONE->value, Room::TYPE_ONE_TO_ONE);
+
+		$this->service->setType($room, Room::TYPE_ONE_TO_ONE_FORMER, true);
+
+		$this->assertSame(Room::TYPE_ONE_TO_ONE_FORMER, $room->getType());
+	}
+
 	public static function dataCreateConversationClassifiedWithObject(): array {
 		return [
 			'Object type and id' => [Room::OBJECT_TYPE_EVENT, '1234#5678'],
@@ -617,5 +669,162 @@ class RoomServiceTest extends TestCase {
 			'objectType' => 'file',
 			'objectId' => '42',
 		], $auditEvents[0]->getParameters());
+	}
+
+	public function testDeleteRoomDeletesRoomData(): void {
+		$banMapper = new BanMapper(Server::get(IDBConnection::class));
+		$botConversationMapper = new BotConversationMapper(Server::get(IDBConnection::class));
+		$roomId = random_int(1_000_000, 9_000_000);
+		$otherRoomId = $roomId + 1;
+		foreach ([$roomId, $otherRoomId] as $banRoomId) {
+			$ban = new Ban();
+			$ban->setRoomId($banRoomId);
+			$ban->setModeratorActorType(Attendee::ACTOR_USERS);
+			$ban->setModeratorActorId('moderator');
+			$ban->setBannedActorType(Attendee::ACTOR_USERS);
+			$ban->setBannedActorId('banned');
+			$ban->setBannedTime(new \DateTime());
+			$banMapper->insert($ban);
+
+			$bot = new BotConversation();
+			$bot->setBotId(1);
+			$bot->setToken('t' . $banRoomId);
+			$botConversationMapper->insert($bot);
+		}
+
+		$room = $this->createMock(Room::class);
+		$room->method('getId')->willReturn($roomId);
+		$room->method('getToken')->willReturn('t' . $roomId);
+		$room->method('getBreakoutRoomMode')->willReturn(BreakoutRoom::MODE_NOT_CONFIGURED);
+		$room->method('isFederatedConversation')->willReturn(false);
+		$this->participantService->method('getParticipantUserIds')->willReturn([]);
+
+		$avatarService = $this->createMock(AvatarService::class);
+		$avatarService->expects($this->once())->method('deleteAvatarFolder')->with($room);
+		$this->overwriteService(AvatarService::class, $avatarService);
+
+		try {
+			$this->service->deleteRoom($room);
+		} finally {
+			$this->restoreService(AvatarService::class);
+		}
+
+		$this->assertSame([], $banMapper->findByRoomId($roomId));
+		$this->assertSame([], $botConversationMapper->findForToken('t' . $roomId));
+
+		$otherBans = $banMapper->findByRoomId($otherRoomId);
+		$this->assertCount(1, $otherBans);
+		$banMapper->delete($otherBans[0]);
+		$otherBots = $botConversationMapper->findForToken('t' . $otherRoomId);
+		$this->assertCount(1, $otherBots);
+		$botConversationMapper->delete($otherBots[0]);
+	}
+
+	private function createTeamRoom(): Room&MockObject {
+		$room = $this->createMock(Room::class);
+		$room->method('getType')->willReturn(Room::TYPE_GROUP);
+		$room->method('getObjectType')->willReturn(Room::OBJECT_TYPE_TEAM);
+		$room->method('getListable')->willReturn(Room::LISTABLE_NONE);
+		$room->method('getSIPEnabled')->willReturn(Webinary::SIP_DISABLED);
+		return $room;
+	}
+
+	public function testCreateTeamConversationMustBeAGroupConversation(): void {
+		$this->manager->expects($this->never())->method('createRoom');
+
+		$this->expectException(CreationException::class);
+		$this->expectExceptionMessage(CreationException::REASON_TYPE);
+
+		$this->service->createConversation(Room::TYPE_PUBLIC, 'Team', null, Room::OBJECT_TYPE_TEAM, 'team1');
+	}
+
+	public function testCreateTeamConversationIsNeverListedOrReachableByPhone(): void {
+		$room = $this->createMock(Room::class);
+		$this->manager->expects($this->once())
+			->method('createRoom')
+			->willReturnCallback(function (int $type, string $name, string $objectType, string $objectId, string $password, ?int $readOnly, ?int $listable, ?int $messageExpiration, ?int $lobbyState, ?\DateTime $lobbyTimer, ?int $sipEnabled) use ($room): Room {
+				$this->assertSame(Room::OBJECT_TYPE_TEAM, $objectType);
+				$this->assertSame(Room::LISTABLE_NONE, $listable);
+				$this->assertSame(Webinary::SIP_DISABLED, $sipEnabled);
+				return $room;
+			});
+
+		$this->service->createConversation(Room::TYPE_GROUP, 'Team', null, Room::OBJECT_TYPE_TEAM, 'team1', listable: Room::LISTABLE_ALL, sipEnabled: Webinary::SIP_ENABLED);
+	}
+
+	public function testSetTypeToPublicThrowsForTeamConversation(): void {
+		$this->expectException(TypeException::class);
+		$this->expectExceptionMessage(TypeException::REASON_TYPE);
+
+		$this->service->setType($this->createTeamRoom(), Room::TYPE_PUBLIC);
+	}
+
+	public function testSetListableThrowsForTeamConversation(): void {
+		$this->expectException(ListableException::class);
+		$this->expectExceptionMessage(ListableException::REASON_TYPE);
+
+		$this->service->setListable($this->createTeamRoom(), Room::LISTABLE_USERS);
+	}
+
+	public function testSetSIPEnabledThrowsForTeamConversation(): void {
+		$this->expectException(SipConfigurationException::class);
+		$this->expectExceptionMessage(SipConfigurationException::REASON_TYPE);
+
+		$this->service->setSIPEnabled($this->createTeamRoom(), Webinary::SIP_ENABLED);
+	}
+
+	public function testSetActiveSinceNoOpWhenFlagsUnchanged(): void {
+		$since = new \DateTime();
+		$room = $this->createMock(Room::class);
+		$room->method('getActiveSince')->willReturn($since);
+		$room->method('getCallFlag')->willReturn(Participant::FLAG_WITH_VIDEO);
+		$room->expects($this->never())->method('setActiveSince');
+		$room->expects($this->never())->method('setCallFlag');
+
+		$result = $this->service->setActiveSince($room, null, $since, Participant::FLAG_WITH_VIDEO, false);
+
+		$this->assertFalse($result);
+	}
+
+	public function testSetActiveSinceUpgradesCallFlagOnly(): void {
+		$since = new \DateTime();
+		$room = $this->createMock(Room::class);
+		$room->method('getActiveSince')->willReturn($since);
+		$room->method('getCallFlag')->willReturn(Participant::FLAG_IN_CALL);
+		$room->method('getId')->willReturn(0);
+		$room->expects($this->never())->method('setActiveSince');
+		$room->expects($this->once())->method('setCallFlag')
+			->with(Participant::FLAG_IN_CALL | Participant::FLAG_WITH_VIDEO);
+
+		$result = $this->service->setActiveSince($room, null, $since, Participant::FLAG_WITH_VIDEO, false);
+
+		$this->assertFalse($result);
+	}
+
+	public function testSetActiveSinceSetsActiveSinceAndCallFlagOnFreshCall(): void {
+		$since = new \DateTime();
+		$room = $this->createMock(Room::class);
+		$room->method('getActiveSince')->willReturn(null);
+		$room->method('getCallFlag')->willReturn(Participant::FLAG_DISCONNECTED);
+		$room->method('getId')->willReturn(0);
+		$room->expects($this->once())->method('setActiveSince')->with($since);
+		$room->expects($this->once())->method('setCallFlag')->with(Participant::FLAG_WITH_VIDEO);
+
+		$this->service->setActiveSince($room, null, $since, Participant::FLAG_WITH_VIDEO, false);
+	}
+
+	public function testSetActiveSinceMergesExistingFlagOnFreshCall(): void {
+		// Verifies that flag merging (previously $this->callFlag |= $callFlag in Room)
+		// is preserved after moving to $callFlag |= $oldCallFlag in RoomService.
+		$since = new \DateTime();
+		$room = $this->createMock(Room::class);
+		$room->method('getActiveSince')->willReturn(null);
+		$room->method('getCallFlag')->willReturn(Participant::FLAG_IN_CALL);
+		$room->method('getId')->willReturn(0);
+		$room->expects($this->once())->method('setActiveSince')->with($since);
+		$room->expects($this->once())->method('setCallFlag')
+			->with(Participant::FLAG_IN_CALL | Participant::FLAG_WITH_VIDEO);
+
+		$this->service->setActiveSince($room, null, $since, Participant::FLAG_WITH_VIDEO, false);
 	}
 }

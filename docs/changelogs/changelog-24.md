@@ -5,6 +5,125 @@
 # Changelog
 All notable changes to this project will be documented in this file.
 
+## 24.0.11 – 2026-12-18
+### Changed
+- Update translations
+
+### Fixed
+- fix(collaborators): Fix too strict type checking when searching
+  [#20866](https://github.com/nextcloud/spreed/pull/20866)
+
+## 24.0.10 – 2026-12-17
+### Changed
+- Update translations
+
+### Fixed
+- fix(tags): keep collapsed state locally during maintenance mode
+  [#20850](https://github.com/nextcloud/spreed/pull/20850)
+- fix(chat): skip early poll after switching conversations
+  [#20839](https://github.com/nextcloud/spreed/pull/20839)
+- fix(chat): show why an attachment upload was denied
+  [#20813](https://github.com/nextcloud/spreed/pull/20813)
+- fix(private-reply): Allow to reply privately to file share message
+  [#20809](https://github.com/nextcloud/spreed/pull/20809)
+- fix(lobby): Don't show lobbied messages as references and private replies
+  [#20753](https://github.com/nextcloud/spreed/pull/20753)
+
+## 24.0.9 – 2026-12-10
+### Added
+- feat(external-call): Allow the service to rename a conversation 
+  [#20482](https://github.com/nextcloud/spreed/pull/20482)
+- feat(device-check): add browser check for virtual-bg support
+  [#20406](https://github.com/nextcloud/spreed/pull/20406)
+
+### Changed
+-  fix(threads): Limit renaming threads without permission and in read-only conversations
+  [#20414](https://github.com/nextcloud/spreed/pull/20414)
+
+### Fixed
+- fix(auth): add 'Log in' option to password-protect screen
+  [#20742](https://github.com/nextcloud/spreed/pull/20742)
+- fix(call): Don't allow immediate unmuting after getting force muted
+  [#20739](https://github.com/nextcloud/spreed/pull/20739)
+- fix(SIP): do not call back phone participants
+  [#20734](https://github.com/nextcloud/spreed/pull/20734)
+- fix(federation): Confirm re-invite credentials with host before overwritign accepted invitation
+  [#20732](https://github.com/nextcloud/spreed/pull/20732)
+- fix(chat): replace '1 more participant' with mention in combined messages
+  [#20728](https://github.com/nextcloud/spreed/pull/20728)
+- fix(call): declare Firefox simulcast layers in ascending order
+  [#20717](https://github.com/nextcloud/spreed/pull/20717)
+- fix(MessagesGroup): keep author avatar sticky when a pinned message is shown
+  [#20691](https://github.com/nextcloud/spreed/pull/20691)
+- fix(conversation): keep picture when window is resized during creation
+  [#20666](https://github.com/nextcloud/spreed/pull/20666)
+- fix(upload): Keep file extension in Draft/ folder for mimetype checks
+  [#20656](https://github.com/nextcloud/spreed/pull/20656)
+- fix(call): Apply WebKit workarounds to all iOS browsers
+  [#20653](https://github.com/nextcloud/spreed/pull/20653)
+- fix(chat): todo list check breaks in scheduled messages
+  [#20502](https://github.com/nextcloud/spreed/pull/20502)
+- fix(background): Ensure Talk/Backgrounds/ exists when uploading new background
+  [#20489](https://github.com/nextcloud/spreed/pull/20489)
+- fix(call): reduce virtual background performance load
+  [#20417](https://github.com/nextcloud/spreed/pull/20417)
+- fix(chat): Use more visible color for highlight of message
+  [#20367](https://github.com/nextcloud/spreed/pull/20367)
+- fix(chat): Restore highlight animation for messages in bubble layout
+  [#20320](https://github.com/nextcloud/spreed/pull/20320)
+
+## 24.0.8 – 2026-11-12
+### Changed
+- Update translations
+
+### Fixed
+- fix: Verify read marker before setting
+  [#20289](https://github.com/nextcloud/spreed/pull/20289)
+- fix(sharing-sidebar): Fix session handling when checking share password authentication
+  [#20270](https://github.com/nextcloud/spreed/pull/20270)
+- fix(webrtc): Fix Firefox simulcast race condition
+  [#20258](https://github.com/nextcloud/spreed/pull/20258)
+- fix(AdminSettings): do not rely on Report.toJSON() for CSP violations
+  [#20244](https://github.com/nextcloud/spreed/pull/20244)
+- fix(polls): Expire polls and votes when message expiration is on
+  [#20180](https://github.com/nextcloud/spreed/pull/20180)
+
+## 24.0.7 – 2026-11-05
+### Added
+- feat(external-call): Allow the service to set the participant list
+  [#20063](https://github.com/nextcloud/spreed/pull/20063)
+
+### Changed
+- Update translations
+
+### Fixed
+- fix(notifications): open conversation from notification action without page reload
+  [#20165](https://github.com/nextcloud/spreed/pull/20165)
+- fix(sharing): Remove file from shared folder on message delete
+  [#20151](https://github.com/nextcloud/spreed/pull/20151)
+- fix(lobby): Skip content during lobby
+  [#20149](https://github.com/nextcloud/spreed/pull/20149)
+- fix(dashboard): Don't treat "no mention" as unread when the read marker is negative
+  [#20136](https://github.com/nextcloud/spreed/pull/20136)
+- fix: do not encode query params as special characters
+  [#20120](https://github.com/nextcloud/spreed/pull/20120)
+- fix(expiration): Improve shown expiration time
+  [#20067](https://github.com/nextcloud/spreed/pull/20067)
+- fix(Matterbridge): fix a regression in the additional validation of the bridge parts
+  [#20058](https://github.com/nextcloud/spreed/pull/20058)
+- fix: Mark session as inactive again after rejoin
+  [#20042](https://github.com/nextcloud/spreed/pull/20042)
+- fix(dashboard): add password protection to instant meeting
+  [#20022](https://github.com/nextcloud/spreed/pull/20022)
+- fix(reminder): Add "Next weekend" option to message reminders
+  [#19950](https://github.com/nextcloud/spreed/pull/19950)
+- fix(admin): Limit certificate check to configured hosts
+  [#19923](https://github.com/nextcloud/spreed/pull/19923)
+- fix(attachment): Fix "Download file" option for guests when "conversation folder" is used
+  [#19910](https://github.com/nextcloud/spreed/pull/19910)
+- fix(sharing): Scope share child permission updates to userroom shares
+  [#19864](https://github.com/nextcloud/spreed/pull/19864)
+
 ## 24.0.6 – 2026-10-15
 ### Changed
 - Update dependencies

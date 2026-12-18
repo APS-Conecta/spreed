@@ -45,13 +45,13 @@ use OCA\Talk\Model\BreakoutRoom;
 use OCA\Talk\Model\Message;
 use OCA\Talk\Model\Poll;
 use OCA\Talk\Model\Session;
-use OCA\Talk\Model\Vote;
 use OCA\Talk\Participant;
 use OCA\Talk\Room;
 use OCA\Talk\Service\ParticipantService;
 use OCA\Talk\Service\PollService;
 use OCA\Talk\Service\SessionService;
 use OCA\Talk\Service\ThreadService;
+use OCA\Talk\Webinary;
 use OCP\AppFramework\Db\DoesNotExistException;
 use OCP\AppFramework\Utility\ITimeFactory;
 use OCP\EventDispatcher\Event;
@@ -513,6 +513,11 @@ class Listener implements IEventListener {
 			],
 		];
 
+		if ($room->getLobbyState() !== Webinary::LOBBY_NONE) {
+			$this->externalSignaling->sendRoomMessage($room, $data);
+			return;
+		}
+
 		$l10n = $this->l10nFactory->get(Application::APP_ID, 'en');
 		$message = $this->messageParser->createMessage($event->getRoom(), null, $comment, $l10n);
 		$this->messageParser->parseMessage($message);
@@ -570,7 +575,8 @@ class Listener implements IEventListener {
 			],
 		];
 
-		if (!in_array($messageType, self::SYSTEM_MESSAGE_TYPE_RELAY, true)) {
+		if (!in_array($messageType, self::SYSTEM_MESSAGE_TYPE_RELAY, true)
+			|| $room->getLobbyState() !== Webinary::LOBBY_NONE) {
 			$this->externalSignaling->sendRoomMessage($room, $data);
 			return;
 		}
@@ -602,21 +608,20 @@ class Listener implements IEventListener {
 		}
 
 		if ($messageType === 'object_shared' && isset($params['objectType']) && $params['objectType'] === 'talk-poll') {
-			$poll = $this->pollService->getPoll($event->getRoom()->getId(), $params['objectId']);
-			$data['chat']['comment']['poll'] = $poll->renderAsPoll();
-		}
-
-		if ($messageType === 'poll_voted' && isset($params['poll']['id'])) {
-			$poll = $this->pollService->getPoll($event->getRoom()->getId(), $params['poll']['id']);
-			$data['chat']['comment']['poll'] = $poll->renderAsPoll();
+			try {
+				$poll = $this->pollService->getPoll($room->getId(), (int)$params['objectId']);
+				$data['chat']['comment']['poll'] = $this->pollService->renderPoll($poll);
+			} catch (DoesNotExistException) {
+				// Poll was deleted in the meantime
+			}
 		}
 
 		if ($messageType === 'poll_closed' && isset($params['poll']['id'])) {
-			$poll = $this->pollService->getPoll($event->getRoom()->getId(), $params['poll']['id']);
-			$data['chat']['comment']['poll'] = $poll->renderAsPoll();
-			if ($poll->getResultMode() !== Poll::MODE_HIDDEN) {
-				$votes = $this->pollService->getVotes($poll);
-				$data['chat']['comment']['poll']['votes'] = array_map(fn (Vote $vote) => $vote->asArray(), $votes);
+			try {
+				$poll = $this->pollService->getPoll($room->getId(), (int)$params['poll']['id']);
+				$data['chat']['comment']['poll'] = $this->pollService->renderPoll($poll);
+			} catch (DoesNotExistException) {
+				// Poll was deleted in the meantime
 			}
 		}
 
@@ -654,6 +659,11 @@ class Listener implements IEventListener {
 				'refresh' => true,
 			],
 		];
+
+		if ($room->getLobbyState() !== Webinary::LOBBY_NONE) {
+			$this->externalSignaling->sendRoomMessage($room, $data);
+			return;
+		}
 
 		$comment = $event->getMessage();
 		$messageType = $event instanceof ReactionAddedEvent ? ChatManager::VERB_REACTION : 'reaction_revoked';

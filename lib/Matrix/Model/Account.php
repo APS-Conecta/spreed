@@ -40,8 +40,12 @@ use OCP\DB\Types;
  * @method ?string getOlmAccount()
  * @method void setVerification(?string $verification)
  * @method ?string getVerification()
+ * @method void setMasterKey(?string $masterKey)
+ * @method ?string getMasterKey()
  * @method void setBackupKey(?string $backupKey)
  * @method ?string getBackupKey()
+ * @method void setFailedRooms(?string $failedRooms)
+ * @method ?string getFailedRooms()
  */
 class Account extends SnowflakeAwareEntity implements \JsonSerializable {
 	public const STATUS_ACTIVE = 0;
@@ -67,6 +71,10 @@ class Account extends SnowflakeAwareEntity implements \JsonSerializable {
 	protected ?string $verification = null;
 	/** Encrypted key and version of the key backup, to get missing room keys from it */
 	protected ?string $backupKey = null;
+	/** Public master cross-signing key of the user, pinned when another device of the user verified it */
+	protected ?string $masterKey = null;
+	/** JSON map of Matrix rooms that failed to sync, to sync them again on their own */
+	protected ?string $failedRooms = null;
 
 	public function __construct() {
 		$this->addType('userId', Types::STRING);
@@ -83,6 +91,30 @@ class Account extends SnowflakeAwareEntity implements \JsonSerializable {
 		$this->addType('olmAccount', Types::TEXT);
 		$this->addType('verification', Types::TEXT);
 		$this->addType('backupKey', Types::TEXT);
+		$this->addType('masterKey', Types::STRING);
+		$this->addType('failedRooms', Types::TEXT);
+	}
+
+	/**
+	 * @return array<string, array{attempts: int, retryAt: int}> Failed retries and time of the next one, indexed by Matrix room id
+	 */
+	public function getFailedRoomsArray(): array {
+		$decoded = $this->failedRooms !== null ? json_decode($this->failedRooms, true, 512, JSON_THROW_ON_ERROR) : null;
+		$rooms = [];
+		$decodedRooms = is_array($decoded) ? $decoded : [];
+		foreach ($decodedRooms as $roomId => $room) {
+			if (is_array($room) && is_int($room['attempts'] ?? null) && is_int($room['retryAt'] ?? null)) {
+				$rooms[(string)$roomId] = ['attempts' => $room['attempts'], 'retryAt' => $room['retryAt']];
+			}
+		}
+		return $rooms;
+	}
+
+	/**
+	 * @param array<string, array{attempts: int, retryAt: int}> $rooms
+	 */
+	public function setFailedRoomsArray(array $rooms): void {
+		$this->setFailedRooms($rooms !== [] ? json_encode($rooms, JSON_THROW_ON_ERROR) : null);
 	}
 
 	/**
@@ -92,8 +124,10 @@ class Account extends SnowflakeAwareEntity implements \JsonSerializable {
 	public function jsonSerialize(): array {
 		/** @var numeric-string $homeserverId */
 		$homeserverId = $this->getHomeserverId();
+		/** @var numeric-string $id */
+		$id = $this->getId();
 		return [
-			'id' => (string)$this->getId(),
+			'id' => $id,
 			'homeserverId' => $homeserverId,
 			'mxid' => $this->getMxid(),
 			'deviceId' => $this->getDeviceId(),

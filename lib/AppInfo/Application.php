@@ -9,9 +9,11 @@ declare(strict_types=1);
 namespace OCA\Talk\AppInfo;
 
 use OCA\Circles\Events\AddingCircleMemberEvent;
+use OCA\Circles\Events\ChangingCircleOwnerEvent;
 use OCA\Circles\Events\CircleDestroyedEvent;
 use OCA\Circles\Events\CircleEditedEvent;
 use OCA\Circles\Events\EditingCircleEvent;
+use OCA\Circles\Events\EditingCircleMemberEvent;
 use OCA\Circles\Events\RemovingCircleMemberEvent;
 use OCA\Files\Event\LoadSidebar;
 use OCA\Files_Sharing\Event\BeforeTemplateRenderedEvent;
@@ -28,9 +30,11 @@ use OCA\Talk\Chat\Parser\UserMention;
 use OCA\Talk\Chat\SystemMessage\Listener as SystemMessageListener;
 use OCA\Talk\Collaboration\Collaborators\Listener as CollaboratorsListener;
 use OCA\Talk\Collaboration\Reference\ReferenceInvalidationListener;
+use OCA\Talk\Collaboration\Reference\RenderReferenceListener;
 use OCA\Talk\Collaboration\Reference\TalkReferenceProvider;
 use OCA\Talk\Collaboration\Resources\ConversationProvider;
 use OCA\Talk\Collaboration\Resources\Listener as ResourceListener;
+use OCA\Talk\Config;
 use OCA\Talk\ConfigLexicon;
 use OCA\Talk\Dashboard\TalkWidget;
 use OCA\Talk\Deck\DeckPluginLoader;
@@ -99,6 +103,7 @@ use OCA\Talk\Listener\DisplayNameListener;
 use OCA\Talk\Listener\FeaturePolicyListener;
 use OCA\Talk\Listener\GroupDeletedListener;
 use OCA\Talk\Listener\GroupMembershipListener;
+use OCA\Talk\Listener\GuestUploadListener;
 use OCA\Talk\Listener\LoadNavigationEntryListener;
 use OCA\Talk\Listener\NoteToSelfListener;
 use OCA\Talk\Listener\RestrictStartingCalls as RestrictStartingCallsListener;
@@ -128,6 +133,7 @@ use OCA\Talk\Settings\BeforePreferenceSetEventListener;
 use OCA\Talk\Settings\Personal;
 use OCA\Talk\SetupCheck\BackgroundBlurLoading;
 use OCA\Talk\SetupCheck\Configuration;
+use OCA\Talk\SetupCheck\ExpensiveRepairSteps;
 use OCA\Talk\SetupCheck\FederationLockCache;
 use OCA\Talk\SetupCheck\HighPerformanceBackend;
 use OCA\Talk\SetupCheck\NotifyPush;
@@ -142,9 +148,11 @@ use OCP\AppFramework\App;
 use OCP\AppFramework\Bootstrap\IBootContext;
 use OCP\AppFramework\Bootstrap\IBootstrap;
 use OCP\AppFramework\Bootstrap\IRegistrationContext;
+use OCP\AppFramework\Services\IAppConfig;
 use OCP\Calendar\Events\CalendarObjectCreatedEvent;
 use OCP\Calendar\Events\CalendarObjectUpdatedEvent;
 use OCP\Collaboration\AutoComplete\AutoCompleteFilterEvent;
+use OCP\Collaboration\Reference\RenderReferenceEvent;
 use OCP\Collaboration\Resources\IProviderManager;
 use OCP\Collaboration\Resources\LoadAdditionalScriptsEvent;
 use OCP\Config\BeforePreferenceSetEvent;
@@ -158,7 +166,6 @@ use OCP\Group\Events\GroupChangedEvent;
 use OCP\Group\Events\GroupDeletedEvent;
 use OCP\Group\Events\UserAddedEvent;
 use OCP\Group\Events\UserRemovedEvent;
-use OCP\IConfig;
 use OCP\Navigation\Events\LoadAdditionalEntriesEvent;
 use OCP\OCM\Events\ResourceTypeRegisterEvent;
 use OCP\Security\CSP\AddContentSecurityPolicyEvent;
@@ -272,6 +279,7 @@ class Application extends App implements IBootstrap {
 		$context->registerEventListener(ParticipantModifiedEvent::class, ReferenceInvalidationListener::class);
 		$context->registerEventListener(RoomDeletedEvent::class, ReferenceInvalidationListener::class);
 		$context->registerEventListener(RoomModifiedEvent::class, ReferenceInvalidationListener::class);
+		$context->registerEventListener(RenderReferenceEvent::class, RenderReferenceListener::class);
 
 		// Resources listeners
 		$context->registerEventListener(AttendeesAddedEvent::class, ResourceListener::class);
@@ -279,6 +287,12 @@ class Application extends App implements IBootstrap {
 		$context->registerEventListener(EmailInvitationSentEvent::class, ResourceListener::class);
 		$context->registerEventListener(RoomDeletedEvent::class, ResourceListener::class);
 		$context->registerEventListener(RoomModifiedEvent::class, ResourceListener::class);
+
+		// Guest uploads
+		$context->registerEventListener(AttendeesRemovedEvent::class, GuestUploadListener::class);
+		$context->registerEventListener(RoomModifiedEvent::class, GuestUploadListener::class);
+		$context->registerEventListener(RoomDeletedEvent::class, GuestUploadListener::class);
+		$context->registerEventListener(ParticipantModifiedEvent::class, GuestUploadListener::class);
 
 		// Sharing listeners
 		$context->registerEventListener(BeforeShareCreatedEvent::class, ShareListener::class, 1000);
@@ -299,7 +313,9 @@ class Application extends App implements IBootstrap {
 		$context->registerEventListener(EditingCircleEvent::class, CircleEditedListener::class);
 		$context->registerEventListener(CircleEditedEvent::class, CircleEditedListener::class);
 		$context->registerEventListener(AddingCircleMemberEvent::class, CircleMembershipListener::class);
+		$context->registerEventListener(EditingCircleMemberEvent::class, CircleMembershipListener::class);
 		$context->registerEventListener(RemovingCircleMemberEvent::class, CircleMembershipListener::class);
+		$context->registerEventListener(ChangingCircleOwnerEvent::class, CircleMembershipListener::class);
 
 		// Notification listeners
 		$context->registerEventListener(AttendeesAddedEvent::class, NotificationListener::class);
@@ -333,6 +349,7 @@ class Application extends App implements IBootstrap {
 		$context->registerEventListener(LobbyModifiedEvent::class, TalkV1RoomModifiedListener::class);
 		$context->registerEventListener(RoomModifiedEvent::class, TalkV1RoomModifiedListener::class);
 		$context->registerEventListener(ChatMessageSentEvent::class, TalkV1MessageSentListener::class);
+		$context->registerEventListener(ReactionAddedEvent::class, TalkV1MessageSentListener::class);
 		$context->registerEventListener(SystemMessageSentEvent::class, TalkV1MessageSentListener::class);
 		$context->registerEventListener(SystemMessagesMultipleSentEvent::class, TalkV1MessageSentListener::class);
 		$context->registerEventListener(AttendeeRemovedEvent::class, TalkV1CancelRetryOCMListener::class);
@@ -417,6 +434,7 @@ class Application extends App implements IBootstrap {
 		$context->registerSetupCheck(RecordingBackend::class);
 		$context->registerSetupCheck(SIPConfiguration::class);
 		$context->registerSetupCheck(BackgroundBlurLoading::class);
+		$context->registerSetupCheck(ExpensiveRepairSteps::class);
 	}
 
 	#[\Override]
@@ -440,10 +458,10 @@ class Application extends App implements IBootstrap {
 	}
 
 	public function registerCloudFederationProviderManager(
-		IConfig $config,
+		IAppConfig $appConfig,
 		ICloudFederationProviderManager $manager,
 	): void {
-		if ($config->getAppValue('spreed', 'federation_enabled', 'no') !== 'yes') {
+		if (!$appConfig->getAppValueBool(Config::FEDERATION_ENABLED)) {
 			return;
 		}
 

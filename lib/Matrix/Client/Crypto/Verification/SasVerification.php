@@ -9,6 +9,8 @@ declare(strict_types=1);
 namespace OCA\Talk\Matrix\Client\Crypto\Verification;
 
 use OCA\Talk\Matrix\Client\Crypto\CryptoException;
+use OCA\Talk\Matrix\Client\Util\Canonical;
+use SensitiveParameter;
 
 /**
  * State machine of one `m.sas.v1` self-verification (our device vs. another
@@ -35,11 +37,13 @@ final class SasVerification {
 	private array $outgoing = [];
 	private Sas $sas;
 	private bool $weStarted = false;
-	/** @var array<string, mixed>|null */
-	private ?array $startContent = null;
+	/** Canonical JSON of the content of the start event, as the other device hashes it for the commitment */
+	private ?string $startContent = null;
 	private ?string $theirCommitment = null;
 	private ?string $theirPublicKey = null;
 	private bool $theirMacVerified = false;
+	/** @var list<string> Keys besides the device key whose MAC matched, like the master cross-signing key */
+	private array $verifiedKeys = [];
 	private bool $ourMacSent = false;
 	private ?string $theirEd25519 = null;
 
@@ -79,8 +83,9 @@ final class SasVerification {
 	 * Feed an incoming to-device verification event of this transaction.
 	 * @param array<string, mixed> $content
 	 * @param callable(string $deviceId): ?string $deviceEd25519 resolves the other device's Ed25519 key (base64)
+	 * @param ?string $canonicalContent Canonical JSON of the content as sent, decoded as object, see {@see \OCA\Talk\Matrix\Client\Util\Canonical}
 	 */
-	public function handle(string $type, array $content, callable $deviceEd25519): void {
+	public function handle(string $type, array $content, callable $deviceEd25519, ?string $canonicalContent = null): void {
 		if ($this->state === self::STATE_DONE || $this->state === self::STATE_CANCELLED) {
 			return;
 		}
@@ -127,7 +132,7 @@ final class SasVerification {
 					$this->cancel('m.unknown_method', 'Unsupported MAC method');
 					return;
 				}
-				$this->startContent = $content;
+				$this->startContent = $canonicalContent ?? Canonical::encode($content);
 				$this->state = self::STATE_ACCEPTED;
 				$this->outgoing[] = ['type' => 'm.key.verification.accept', 'content' => [
 					'transaction_id' => $this->transactionId,
@@ -135,7 +140,7 @@ final class SasVerification {
 					'hash' => Sas::HASH,
 					'message_authentication_code' => Sas::MAC,
 					'short_authentication_string' => [Sas::SAS_EMOJI],
-					'commitment' => Sas::commitment($this->sas->getPublicKey(), $content),
+					'commitment' => Sas::commitment($this->sas->getPublicKey(), $this->startContent),
 				]];
 				break;
 
@@ -160,7 +165,7 @@ final class SasVerification {
 				$theirKey = (string)($content['key'] ?? '');
 				if ($this->weStarted) {
 					// Verify their commitment
-					if ($this->theirCommitment === null || !hash_equals(rtrim($this->theirCommitment, '='), rtrim(Sas::commitment($theirKey, (array)$this->startContent), '='))) {
+					if ($this->theirCommitment === null || !hash_equals(mb_rtrim($this->theirCommitment, '='), mb_rtrim(Sas::commitment($theirKey, (string)$this->startContent), '='))) {
 						$this->cancel('m.mismatched_commitment', 'Commitment mismatch');
 						return;
 					}
@@ -206,9 +211,11 @@ final class SasVerification {
 	}
 
 	/**
-	 * Emoji to compare once the keys were exchanged
+	 * Emoji to compare once the keys were exchanged, with their English names
+	 * For the frontend, the user's language is used to get the translated names
+	 * from the official matrix translation, with a fallback to English.
 	 *
-	 * @return list<array{emoji: string, name: string}>
+	 * @return list<array{number: int, emoji: string, name: string}>
 	 */
 	public function emoji(): array {
 		return Emoji::fromSasBytes($this->sasBytes());
@@ -244,6 +251,11 @@ final class SasVerification {
 		$this->outgoing[] = ['type' => 'm.key.verification.cancel', 'content' => ['transaction_id' => $this->transactionId, 'code' => $code, 'reason' => $reason]];
 	}
 
+	/** Whether events are waiting to be sent */
+	public function hasOutgoing(): bool {
+		return $this->outgoing !== [];
+	}
+
 	public function isFinished(): bool {
 		return $this->state === self::STATE_DONE || $this->state === self::STATE_CANCELLED;
 	}
@@ -255,7 +267,7 @@ final class SasVerification {
 
 	private function sendStart(): void {
 		$this->weStarted = true;
-		$this->startContent = [
+		$content = [
 			'from_device' => $this->ourDeviceId,
 			'method' => 'm.sas.v1',
 			'transaction_id' => $this->transactionId,
@@ -264,8 +276,9 @@ final class SasVerification {
 			'message_authentication_codes' => [Sas::MAC],
 			'short_authentication_string' => [Sas::SAS_EMOJI],
 		];
+		$this->startContent = Canonical::encode($content);
 		$this->state = self::STATE_STARTED;
-		$this->outgoing[] = ['type' => 'm.key.verification.start', 'content' => $this->startContent];
+		$this->outgoing[] = ['type' => 'm.key.verification.start', 'content' => $content];
 	}
 
 	private function sasBytes(): string {
@@ -279,8 +292,9 @@ final class SasVerification {
 	}
 
 	/**
-	 * The MACs prove that the other device has the key it published, other
-	 * keys it includes (like the master cross-signing key) are not used
+	 * The MACs prove that the other device has the key it published. Other
+	 * keys it includes are kept when their MAC matches, the master
+	 * cross-signing key is identified by its public key.
 	 *
 	 * @param array<string, mixed> $content
 	 */
@@ -293,8 +307,36 @@ final class SasVerification {
 			return false;
 		}
 		$deviceKeyId = 'ed25519:' . $theirDevice;
-		return is_string($macs[$deviceKeyId] ?? null)
-			&& $this->sas->macMatches($macs[$deviceKeyId], (string)$this->theirEd25519, $this->userId, $theirDevice, $this->userId, $this->ourDeviceId, $this->transactionId, $deviceKeyId);
+		if (!is_string($macs[$deviceKeyId] ?? null)
+			|| !$this->sas->macMatches($macs[$deviceKeyId], (string)$this->theirEd25519, $this->userId, $theirDevice, $this->userId, $this->ourDeviceId, $this->transactionId, $deviceKeyId)) {
+			return false;
+		}
+
+		$verifiedKeys = [];
+		foreach ($macs as $keyId => $mac) {
+			$keyId = (string)$keyId;
+			if ($keyId === $deviceKeyId || !str_starts_with($keyId, 'ed25519:')) {
+				continue;
+			}
+			$publicKey = mb_substr($keyId, mb_strlen('ed25519:'));
+			if (!is_string($mac) || !$this->sas->macMatches($mac, $publicKey, $this->userId, $theirDevice, $this->userId, $this->ourDeviceId, $this->transactionId, $keyId)) {
+				// A key the other device does not have, or that the homeserver swapped
+				return false;
+			}
+			$verifiedKeys[] = $publicKey;
+		}
+		$this->verifiedKeys = $verifiedKeys;
+		return true;
+	}
+
+	/**
+	 * Public keys besides the device key whose MAC matched, the master
+	 * cross-signing key of the user when the other device trusts it
+	 *
+	 * @return list<string>
+	 */
+	public function getVerifiedKeys(): array {
+		return $this->state === self::STATE_DONE ? $this->verifiedKeys : [];
 	}
 
 	private function finish(): void {
@@ -308,11 +350,12 @@ final class SasVerification {
 			'state' => $this->state, 'their' => $this->theirDeviceId, 'theirEd' => $this->theirEd25519, 'reason' => $this->cancelReason,
 			'sas' => $this->sas->pickle(), 'weStarted' => $this->weStarted, 'start' => $this->startContent, 'commit' => $this->theirCommitment,
 			'theirKey' => $this->theirPublicKey, 'theirMac' => $this->theirMacVerified, 'ourMac' => $this->ourMacSent,
+			'verifiedKeys' => $this->verifiedKeys,
 			'outgoing' => $this->outgoing,
 		], JSON_THROW_ON_ERROR);
 	}
 
-	public static function unpickle(string $pickle): self {
+	public static function unpickle(#[SensitiveParameter] string $pickle): self {
 		$d = json_decode($pickle, true);
 		if (!is_array($d) || ($d['v'] ?? 0) !== 1) {
 			throw new CryptoException('Invalid verification pickle');
@@ -323,11 +366,12 @@ final class SasVerification {
 		$v->theirEd25519 = $d['theirEd'];
 		$v->cancelReason = $d['reason'];
 		$v->weStarted = (bool)$d['weStarted'];
-		$v->startContent = $d['start'];
+		$v->startContent = is_string($d['start'] ?? null) ? $d['start'] : null;
 		$v->theirCommitment = $d['commit'];
 		$v->theirPublicKey = $d['theirKey'];
 		$v->theirMacVerified = (bool)$d['theirMac'];
 		$v->ourMacSent = (bool)$d['ourMac'];
+		$v->verifiedKeys = is_array($d['verifiedKeys'] ?? null) ? array_values(array_filter($d['verifiedKeys'], 'is_string')) : [];
 		$v->outgoing = $d['outgoing'] ?? [];
 		return $v;
 	}

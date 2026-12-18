@@ -21,10 +21,14 @@ use OCA\Talk\Matrix\Model\EventMap;
 use OCA\Talk\Matrix\Model\EventMapMapper;
 use OCA\Talk\Matrix\Model\MatrixMember;
 use OCA\Talk\Matrix\Model\MatrixRoom;
+use OCA\Talk\Matrix\Service\CryptoService;
+use OCA\Talk\Matrix\Service\MediaService;
 use OCA\Talk\Model\Attendee;
+use OCA\Talk\Model\Message;
 use OCA\Talk\Model\Thread;
 use OCA\Talk\Participant;
 use OCA\Talk\Room;
+use OCA\Talk\Service\AttachmentService;
 use OCA\Talk\Service\ParticipantService;
 use OCA\Talk\Service\ThreadService;
 use OCP\AppFramework\Utility\ITimeFactory;
@@ -32,9 +36,8 @@ use OCP\Comments\IComment;
 use OCP\Comments\ICommentsManager;
 use OCP\Comments\NotFoundException;
 use OCP\DB\Exception;
+use OCP\Files\File;
 use OCP\IL10N;
-use OCP\IURLGenerator;
-use OCP\Security\ICrypto;
 use Psr\Log\LoggerInterface;
 
 /**
@@ -48,10 +51,11 @@ class MessageSyncService {
 		private readonly ICommentsManager $commentsManager,
 		private readonly ParticipantService $participantService,
 		private readonly ThreadService $threadService,
-		private readonly ICrypto $crypto,
+		private readonly MediaService $mediaService,
+		private readonly AttachmentService $attachmentService,
 		private readonly EventMapMapper $eventMapMapper,
+		private readonly CryptoService $cryptoService,
 		private readonly ITimeFactory $timeFactory,
-		private readonly IURLGenerator $urlGenerator,
 		private readonly IL10N $l,
 		private readonly LoggerInterface $logger,
 	) {
@@ -62,9 +66,11 @@ class MessageSyncService {
 	 * @param array<string, MatrixMember> $members indexed by Matrix user id
 	 * @param array<string, Account> $accounts Linked accounts of the members, indexed by Matrix user id
 	 * @param bool $silent Whether the messages are history that should not notify anyone
+	 * @param bool $skipFailingEvents Whether an event that can not be mirrored is skipped, otherwise the room stops there and it's synced again
 	 * @return int Number of new messages
+	 * @throws \Throwable when an event can't be mirrored and is not skipped
 	 */
-	public function apply(Room $room, MatrixRoom $matrixRoom, array $timeline, array $members, array $accounts, bool $silent): int {
+	public function apply(Room $room, MatrixRoom $matrixRoom, array $timeline, array $members, array $accounts, bool $silent, bool $skipFailingEvents = false): int {
 		$messages = 0;
 		foreach ($timeline as $event) {
 			if (!in_array($event->type, ['m.room.message', 'm.sticker', 'm.room.encrypted', 'm.reaction', 'm.room.redaction'], true)) {
@@ -72,10 +78,8 @@ class MessageSyncService {
 			}
 
 			$isEncrypted = $event->type === 'm.room.encrypted';
-			if ($isEncrypted && in_array($event->getRelationType(), ['m.annotation', 'm.replace'], true)) {
-				// ponytail: reactions and edits are skipped until their key is there, they are not applied later
-				continue;
-			}
+			// Redaction removes the ciphertext, so it can never be decrypted
+			$isRedacted = $isEncrypted && !isset($event->content['ciphertext']);
 			if ($this->isReplay($matrixRoom, $event)) {
 				continue;
 			}
@@ -85,16 +89,28 @@ class MessageSyncService {
 			$eventMap->setEventId($event->eventId);
 			$eventMap->setEventType($event->type);
 			$eventMap->setSender($event->sender);
-			if ($isEncrypted) {
+			$eventMap->setOriginServerTs(max(0, $event->originServerTs));
+			if ($isEncrypted && !$isRedacted) {
 				// Kept to replace the placeholder once the key arrives
 				$sessionId = $event->content['session_id'] ?? null;
 				$eventMap->setMegolmSession(is_string($sessionId) ? mb_substr($sessionId, 0, 64) : null);
 				$eventMap->setCiphertext(json_encode($event->content, JSON_THROW_ON_ERROR));
-			} else {
+			} elseif (!$isEncrypted) {
 				$eventMap->setMegolmSession($event->megolmSession);
 				$eventMap->setMegolmIndex($event->megolmIndex);
+				$eventMap->setMegolmSenderKey($event->megolmSenderKey);
+				$eventMap->setAuthenticated($event->authenticated);
 			}
 			if (!$this->eventMapMapper->insertIfNew($eventMap)) {
+				continue;
+			}
+			if ($isRedacted) {
+				// Like a redacted message that is not encrypted
+				continue;
+			}
+			if ($isEncrypted && in_array($event->getRelationType(), ['m.annotation', 'm.replace', 'm.reference'], true)) {
+				// Reactions and edits get no placeholder, they are applied once the key arrives,
+				// references like poll responses are not shown at all
 				continue;
 			}
 
@@ -106,10 +122,15 @@ class MessageSyncService {
 					$event->type === 'm.reaction' => $this->applyReaction($room, $matrixRoom, $event, $actorType, $actorId),
 					$event->type === 'm.room.redaction' => $this->applyRedaction($room, $matrixRoom, $event, $actorType, $actorId),
 					$event->getRelationType() === 'm.replace' => $this->applyEdit($room, $matrixRoom, $event, $actorType, $actorId),
-					default => $this->postMessage($room, $matrixRoom, $eventMap, $event, $members, $accounts, $actorType, $actorId, $silent),
+					default => $this->postMessage($room, $matrixRoom, $event, $members, $accounts, $actorType, $actorId, $silent),
 				};
 			} catch (\Throwable $e) {
-				$this->logger->warning('Matrix event ' . $event->eventId . ' could not be mirrored', ['exception' => $e]);
+				if (!$skipFailingEvents) {
+					// Not claimed, so syncing the room again mirrors it and the later events in order
+					$this->eventMapMapper->delete($eventMap);
+					throw $e;
+				}
+				$this->logger->warning('Matrix event ' . $event->eventId . ' could not be mirrored and is skipped', ['exception' => $e]);
 				continue;
 			}
 
@@ -128,7 +149,7 @@ class MessageSyncService {
 	 * @param array<string, MatrixMember> $members
 	 * @param array<string, Account> $accounts
 	 */
-	protected function postMessage(Room $room, MatrixRoom $matrixRoom, EventMap $eventMap, Event $event, array $members, array $accounts, string $actorType, string $actorId, bool $silent): ?IComment {
+	protected function postMessage(Room $room, MatrixRoom $matrixRoom, Event $event, array $members, array $accounts, string $actorType, string $actorId, bool $silent): ?IComment {
 		$threadId = $event->getRelationType() === 'm.thread' ? $this->getThreadId($room, $matrixRoom, $event) : Thread::THREAD_NONE;
 		$replyTo = null;
 		$parentEventId = $event->getInReplyTo();
@@ -138,14 +159,15 @@ class MessageSyncService {
 			$replyTo = $this->getComment($this->getEventMap($matrixRoom, $parentEventId));
 		}
 
-		$object = $this->getSharedObject($eventMap, $event);
-		if ($object !== null) {
+		$sharedObject = $this->getSharedObject($room, $matrixRoom, $event);
+
+		if ($sharedObject !== null) {
 			return $this->chatManager->addSystemMessage(
 				$room,
 				null,
 				$actorType,
 				$actorId,
-				self::getSharedObjectMessage($object),
+				$sharedObject,
 				$this->getDateTime($event),
 				!$silent,
 				replyTo: $replyTo,
@@ -155,11 +177,14 @@ class MessageSyncService {
 		}
 
 		if ($event->type === 'm.room.encrypted') {
-			$message = $this->l->t('Encrypted message, waiting for the key to decrypt it');
+			$sessionId = $event->content['session_id'] ?? null;
+			$message = $this->getPlaceholder(is_string($sessionId)
+				? $this->cryptoService->getWithheldCode($matrixRoom->getAccountId(), $matrixRoom->getMatrixRoomId(), $sessionId, $event->sender)
+				: null);
 		} else {
 			$message = $this->convertMessage($event, $members, $accounts);
 		}
-		if (trim($message) === '') {
+		if (mb_trim($message) === '') {
 			return null;
 		}
 		if (mb_strlen($message) > ChatManager::MAX_CHAT_LENGTH) {
@@ -181,6 +206,35 @@ class MessageSyncService {
 	}
 
 	/**
+	 * Text for an encrypted message that waits for its key
+	 *
+	 * @param ?string $withheldCode Why the sender withheld the key, if they told
+	 */
+	protected function getPlaceholder(?string $withheldCode): string {
+		return match ($withheldCode) {
+			'm.unauthorised' => $this->l->t('Encrypted message from before you joined, it can\'t be decrypted'),
+			'm.unverified' => $this->l->t('Encrypted message, the sender only shares keys with verified devices'),
+			'm.blacklisted' => $this->l->t('Encrypted message, the sender blocked this device'),
+			default => $this->l->t('Encrypted message, waiting for the key to decrypt it'),
+		};
+	}
+
+	/**
+	 * Show why the sender withheld the key in the placeholder of a message that
+	 * waits for it. Open chats show it after reloading, the key may still arrive.
+	 */
+	public function updatePlaceholder(EventMap $eventMap, string $withheldCode): void {
+		$comment = $this->getComment($eventMap);
+		if ($comment === null || $comment->getVerb() !== ChatManager::VERB_MESSAGE
+			|| isset(($comment->getMetaData() ?? [])[Message::METADATA_LAST_EDITED_TIME])) {
+			// No placeholder, or an edit replaced it already
+			return;
+		}
+		$comment->setMessage($this->getPlaceholder($withheldCode));
+		$this->commentsManager->save($comment);
+	}
+
+	/**
 	 * Replace the placeholder of an encrypted message once it was decrypted
 	 *
 	 * @param array<string, MatrixMember> $members indexed by Matrix user id
@@ -192,24 +246,40 @@ class MessageSyncService {
 		}
 		$eventMap->setEventType($event->type);
 		$eventMap->setMegolmIndex($event->megolmIndex);
+		$eventMap->setMegolmSenderKey($event->megolmSenderKey);
+		$eventMap->setAuthenticated($event->authenticated);
 		$eventMap->setCiphertext(null);
 		$this->eventMapMapper->update($eventMap);
 
+		if ($eventMap->getCommentId() === null) {
+			$this->applyDecryptedRelation($room, $matrixRoom, $eventMap, $event, $accounts);
+			return;
+		}
+
 		$comment = $this->getComment($eventMap);
-		if ($comment === null || !in_array($event->type, ['m.room.message', 'm.sticker'], true)) {
+		if ($comment === null || $comment->getVerb() !== ChatManager::VERB_MESSAGE) {
+			return;
+		}
+		if (!in_array($event->type, ['m.room.message', 'm.sticker'], true)) {
+			// Polls, calls and other events that are not mirrored must not leave the placeholder behind
+			$this->removePlaceholder($room, $comment, $event, $accounts);
 			return;
 		}
 
-		$object = $this->getSharedObject($eventMap, $event);
-		if ($object !== null) {
-			$this->eventMapMapper->update($eventMap);
-			// ponytail: the attachment is not added to the shared items of the conversation
+		$sharedObject = $this->getSharedObject($room, $matrixRoom, $event);
+		if ($sharedObject !== null) {
 			$comment->setVerb(ChatManager::VERB_OBJECT_SHARED);
-			$comment->setMessage(self::getSharedObjectMessage($object));
+			$comment->setMessage($sharedObject);
 			$this->commentsManager->save($comment);
+			$data = json_decode($sharedObject, true, flags: JSON_THROW_ON_ERROR);
+			$this->attachmentService->createAttachmentEntry($room, $comment, $data['message'], $data['parameters']);
 			return;
 		}
 
+		if (isset(($comment->getMetaData() ?? [])[Message::METADATA_LAST_EDITED_TIME])) {
+			// An edit was decrypted first and already replaced the placeholder with newer text
+			return;
+		}
 		$message = mb_substr($this->convertMessage($event, $members, $accounts), 0, ChatManager::MAX_CHAT_LENGTH);
 		if (trim($message) === '') {
 			return;
@@ -223,16 +293,60 @@ class MessageSyncService {
 			$this->commentsManager->save($comment);
 			return;
 		}
-		// An edit, so open chats update the message and mentions notify
-		$this->chatManager->editMessage($room, $comment, $participant, $this->timeFactory->getDateTime(), $message);
+		// An edit, so open chats update the message and mentions notify. Dated like the
+		// message itself, so any real edit of it is newer and still applied.
+		$this->chatManager->editMessage($room, $comment, $participant, $this->getDateTime($event), $message);
+	}
+
+	/**
+	 * @param array<string, Account> $accounts
+	 */
+	protected function removePlaceholder(Room $room, IComment $comment, Event $event, array $accounts): void {
+		[$actorType, $actorId] = isset($accounts[$event->sender])
+			? [Attendee::ACTOR_USERS, $accounts[$event->sender]->getUserId()]
+			: [Attendee::ACTOR_MATRIX, $event->sender];
+		$participant = $this->getParticipant($room, $actorType, $actorId);
+		if ($participant === null) {
+			$this->commentsManager->delete((string)$comment->getId());
+			return;
+		}
+		// Deleted like a message, so open chats remove it
+		$this->chatManager->deleteMessage($room, $comment, $participant, $this->getDateTime($event));
+	}
+
+	/**
+	 * Apply a reaction or edit that had no placeholder while it waited for its key
+	 *
+	 * @param array<string, Account> $accounts
+	 */
+	protected function applyDecryptedRelation(Room $room, MatrixRoom $matrixRoom, EventMap $eventMap, Event $event, array $accounts): void {
+		[$actorType, $actorId] = isset($accounts[$event->sender])
+			? [Attendee::ACTOR_USERS, $accounts[$event->sender]->getUserId()]
+			: [Attendee::ACTOR_MATRIX, $event->sender];
+		try {
+			$comment = match (true) {
+				$event->type === 'm.reaction' => $this->applyReaction($room, $matrixRoom, $event, $actorType, $actorId),
+				$event->type === 'm.room.message' && $event->getRelationType() === 'm.replace' => $this->applyEdit($room, $matrixRoom, $event, $actorType, $actorId),
+				default => null,
+			};
+		} catch (\Throwable $e) {
+			$this->logger->warning('Matrix event ' . $event->eventId . ' could not be mirrored', ['exception' => $e]);
+			return;
+		}
+		if ($comment !== null) {
+			// Kept so a later redaction can remove the reaction
+			$eventMap->setCommentId((int)$comment->getId());
+			$this->eventMapMapper->update($eventMap);
+		}
 	}
 
 	/**
 	 * Whether another event of the room used the same Megolm message index
 	 */
 	protected function isReplay(MatrixRoom $matrixRoom, Event $event): bool {
+		// Each stored copy of a session is bound to one user, so a second copy of the same user cannot replay the index
 		if ($event->megolmSession === null || $event->megolmIndex === null
-			|| !$this->eventMapMapper->isMegolmIndexUsed((string)$matrixRoom->getId(), $event->eventId, $event->megolmSession, $event->megolmIndex)) {
+			|| !$this->eventMapMapper->isMegolmIndexUsed((string)$matrixRoom->getId(), $event->eventId, $event->sender, $event->megolmSession, $event->megolmIndex)) {
 			return false;
 		}
 		$this->logger->warning('Matrix event ' . $event->eventId . ' reuses a Megolm message index and was ignored');
@@ -240,35 +354,30 @@ class MessageSyncService {
 	}
 
 	/**
-	 * @param array{type: string, id: string, ...} $object
-	 */
-	protected static function getSharedObjectMessage(array $object): string {
-		return json_encode(['message' => 'object_shared', 'parameters' => ['objectType' => $object['type'], 'objectId' => $object['id'], 'metaData' => $object]], JSON_THROW_ON_ERROR);
-	}
-
-	/**
-	 * Attachments become a link to download them through the homeserver of
-	 * the viewer (images also a thumbnail), locations a location object. The
-	 * keys of encrypted attachments are set on the event map.
+	 * Locations become a location object. Attachments are saved decrypted in the
+	 * attachment folder of the linked user and shared like a file uploaded in
+	 * Talk, attachments that could not be saved are shown like a shared file
+	 * that is no longer available.
 	 *
-	 * @return array{type: string, id: string, name: string, link?: string, latitude?: string, longitude?: string, mxc?: string, thumb?: string, mimetype?: string}|null
+	 * @return string|null The system message about the shared object, null for other events
 	 */
-	protected function getSharedObject(EventMap $eventMap, Event $event): ?array {
+	protected function getSharedObject(Room $room, MatrixRoom $matrixRoom, Event $event): ?string {
 		$msgtype = $event->type === 'm.sticker' ? 'm.image' : ($event->content['msgtype'] ?? null);
-		$name = trim($event->getBody());
+		$body = mb_trim($event->getBody());
 
 		if ($msgtype === 'm.location') {
 			$geoUri = is_string($event->content['geo_uri'] ?? null) ? $event->content['geo_uri'] : '';
 			if (!preg_match(ChatManager::GEO_LOCATION_VALIDATOR, $geoUri) || !preg_match('/^geo:(-?[\d.]+),(-?[\d.]+)/i', $geoUri, $matches)) {
 				return null;
 			}
-			return [
+			$object = [
 				'type' => 'geo-location',
 				'id' => $geoUri,
-				'name' => $name !== '' ? mb_substr($name, 0, 255) : $this->l->t('Location'),
+				'name' => $body !== '' ? mb_substr($body, 0, 255) : $this->l->t('Location'),
 				'latitude' => $matches[1],
 				'longitude' => $matches[2],
 			];
+			return json_encode(['message' => 'object_shared', 'parameters' => ['objectType' => $object['type'], 'objectId' => $object['id'], 'metaData' => $object]], JSON_THROW_ON_ERROR);
 		}
 
 		// Attachments of encrypted rooms are encrypted with their own key
@@ -277,31 +386,40 @@ class MessageSyncService {
 		if (!in_array($msgtype, ['m.image', 'm.file', 'm.video', 'm.audio'], true) || !is_string($mxc) || !str_starts_with($mxc, 'mxc://')) {
 			return null;
 		}
+		$keys = null;
 		if ($file !== null) {
 			try {
 				$keys = Attachment::getKeys($file);
 			} catch (CryptoException) {
 				return null;
 			}
-			$eventMap->setMediaKeys($this->crypto->encrypt(json_encode(array_map('base64_encode', $keys), JSON_THROW_ON_ERROR)));
 		}
 
-		$object = [
-			'type' => 'highlight',
-			'id' => 'matrix-media/' . $eventMap->getId(),
-			'name' => $name !== '' ? mb_substr($name, 0, 255) : $this->l->t('Attachment'),
-			'link' => $this->urlGenerator->linkToRouteAbsolute('spreed.MatrixMedia.download', ['id' => (string)$eventMap->getId()]),
-			'mxc' => $mxc,
-		];
-		$mimetype = $event->content['info']['mimetype'] ?? null;
-		if ($file !== null && is_string($mimetype)) {
-			// The homeserver only knows encrypted files as application/octet-stream
-			$object['mimetype'] = mb_substr($mimetype, 0, 255);
+		$fileName = is_string($event->content['filename'] ?? null) ? mb_trim($event->content['filename']) : '';
+		$caption = $this->getCaption($event);
+		$name = $fileName !== '' ? $fileName : $body;
+		$name = $name !== '' ? mb_substr($name, 0, 127) : $this->l->t('Attachment');
+
+		$node = $this->mediaService->store($room, $matrixRoom, $mxc, $keys, $name);
+		if (!$node instanceof File) {
+			// Without a file the message is shown as a shared file that is no longer available
+			return json_encode(['message' => 'file_shared', 'parameters' => ['metaData' => []]], JSON_THROW_ON_ERROR);
 		}
-		if ($msgtype === 'm.image') {
-			$object['thumb'] = $this->urlGenerator->linkToRouteAbsolute('spreed.MatrixMedia.preview', ['id' => (string)$eventMap->getId()]);
+
+		$metaData = ['mimeType' => $node->getMimeType()];
+		if ($caption !== '') {
+			$metaData['caption'] = mb_substr($caption, 0, ChatManager::MAX_CHAT_LENGTH);
 		}
-		return $object;
+		return json_encode(['message' => 'file_shared', 'parameters' => ['fileId' => (string)$node->getId(), 'metaData' => $metaData]], JSON_THROW_ON_ERROR);
+	}
+
+	/**
+	 * With a file name the body of an attachment is the caption
+	 */
+	protected function getCaption(Event $event): string {
+		$body = mb_trim($event->getBody());
+		$fileName = is_string($event->content['filename'] ?? null) ? mb_trim($event->content['filename']) : '';
+		return $fileName !== '' && $fileName !== $body ? $body : '';
 	}
 
 	protected function applyEdit(Room $room, MatrixRoom $matrixRoom, Event $event, string $actorType, string $actorId): ?IComment {
@@ -314,11 +432,25 @@ class MessageSyncService {
 
 		$comment = $this->getComment($target);
 		$participant = $this->getParticipant($room, $actorType, $actorId);
-		if ($comment === null || $participant === null || $comment->getVerb() !== ChatManager::VERB_MESSAGE) {
+		if ($comment === null || $participant === null || !in_array($comment->getVerb(), [ChatManager::VERB_MESSAGE, ChatManager::VERB_OBJECT_SHARED], true)) {
+			return null;
+		}
+		$lastEdited = ($comment->getMetaData() ?? [])[Message::METADATA_LAST_EDITED_TIME] ?? null;
+		if (is_int($lastEdited) && $lastEdited > $this->getDateTime($event)->getTimestamp()) {
+			// An edit whose key arrived late must not overwrite a newer edit
 			return null;
 		}
 
 		$replacement = new Event($event->eventId, 'm.room.message', $event->sender, $newContent);
+		if ($comment->getVerb() === ChatManager::VERB_OBJECT_SHARED) {
+			// Only the caption of a shared file can be edited, removing it is not supported in Talk
+			$caption = $this->getCaption($replacement);
+			$shared = json_decode($comment->getMessage(), true);
+			if ($caption === '' || !is_array($shared) || ($shared['message'] ?? null) !== 'file_shared') {
+				return null;
+			}
+			return $this->chatManager->editMessage($room, $comment, $participant, $this->getDateTime($event), mb_substr($caption, 0, ChatManager::MAX_CHAT_LENGTH));
+		}
 		$message = $this->convertMessage($replacement, [], []);
 		if (trim($message) === '') {
 			return null;
@@ -349,6 +481,11 @@ class MessageSyncService {
 		if ($target->getSender() !== $event->sender && !$matrixRoom->getPowerLevelsModel()->canRedact($event->sender)) {
 			// The homeserver also delivers redactions of other users' events that clients must not apply without the redact power level
 			return null;
+		}
+		if ($target->getCiphertext() !== null) {
+			// A key that arrives later must not bring the deleted message back
+			$target->setCiphertext(null);
+			$this->eventMapMapper->update($target);
 		}
 		$comment = $this->getComment($target);
 		if ($comment === null) {

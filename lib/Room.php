@@ -12,6 +12,7 @@ use OCA\Talk\Service\RecordingService;
 use OCA\Talk\Service\RoomService;
 use OCP\Comments\IComment;
 use OCP\Server;
+use SensitiveParameter;
 
 class Room {
 	/**
@@ -40,6 +41,7 @@ class Room {
 	public const OBJECT_TYPE_INSTANT_MEETING = 'instant_meeting';
 	public const OBJECT_TYPE_MATRIX = 'matrix';
 	public const OBJECT_TYPE_NOTE_TO_SELF = 'note_to_self';
+	public const OBJECT_TYPE_TEAM = 'team'; // formerly circles
 	/**
 	 * @deprecated No longer used for new conversations
 	 */
@@ -112,6 +114,7 @@ class Room {
 		private readonly string $token,
 		private string $name,
 		private string $description,
+		#[SensitiveParameter]
 		private string $password,
 		private string $avatar,
 		private readonly string $remoteServer,
@@ -134,6 +137,8 @@ class Room {
 		private string $liveTranscriptionLanguageId,
 		private int $lastPinnedId,
 		private int $attributes,
+		private int $guestsFolderId,
+		private string $guestsFolderOwner,
 	) {
 	}
 
@@ -342,7 +347,7 @@ class Room {
 		return $this->password;
 	}
 
-	public function setPassword(string $password): void {
+	public function setPassword(#[SensitiveParameter] string $password): void {
 		$this->password = $password;
 	}
 
@@ -376,11 +381,12 @@ class Room {
 		$this->participant = $participant;
 	}
 
-	public function setActiveSince(\DateTime $since, int $callFlag): void {
-		if (!$this->activeSince) {
-			$this->activeSince = $since;
-		}
-		$this->callFlag |= $callFlag;
+	public function setActiveSince(?\DateTime $activeSince): void {
+		$this->activeSince = $activeSince;
+	}
+
+	public function setCallFlag(int $callFlag): void {
+		$this->callFlag = $callFlag;
 	}
 
 	public function getBreakoutRoomMode(): int {
@@ -455,6 +461,19 @@ class Room {
 	 */
 	public function setMentionPermissions(int $mentionPermissions): void {
 		$this->mentionPermissions = $mentionPermissions;
+	}
+
+	public function getGuestsFolderId(): int {
+		return $this->guestsFolderId;
+	}
+
+	public function getGuestsFolderOwner(): string {
+		return $this->guestsFolderOwner;
+	}
+
+	public function setGuestsFolder(string $owner, int $folderId): void {
+		$this->guestsFolderOwner = $owner;
+		$this->guestsFolderId = $folderId;
 	}
 
 	public function setObjectId(string $objectId): void {

@@ -97,6 +97,9 @@ class SharingContext implements Context {
 				if ($key === 'talkMetaData.replyTo' || $key === 'talkMetaData.threadId') {
 					$value = FeatureContext::getMessageIdForText($value);
 				}
+				if ($key === 'talkMetaData.replyToToken') {
+					$value = FeatureContext::getTokenForIdentifier($value);
+				}
 				if (str_starts_with($key, 'talkMetaData.')) {
 					$talkMetaData[substr($key, 13)] = $value;
 				}
@@ -131,6 +134,32 @@ class SharingContext implements Context {
 		$filePath = $draftPath . '/' . $tempFileName;
 		$this->sendingToTalkAttachmentEndpoint($token, $filePath, [], $desiredName);
 		$this->theHTTPStatusCodeShouldBe($statusCode);
+	}
+
+	/**
+	 * $path is relative to the user's conversation folder (the parent of the Draft folder).
+	 */
+	#[Then('/^user "([^"]*)" gets file "([^"]*)" in conversation folder of room "([^"]*)" with (\d+)$/')]
+	public function userGetsFileInConversationFolder(string $user, string $path, string $room, int $statusCode): void {
+		$token = FeatureContext::getTokenForIdentifier($room);
+		$convFolder = dirname($this->ensureDraftFolderViaProbe($user, $token, false));
+
+		$this->currentUser = $user;
+		$this->sendingToDav('GET', "/$user/$convFolder/$path");
+		$this->theHTTPStatusCodeShouldBe($statusCode);
+	}
+
+	#[Then('/^user "([^"]*)" has (\d+) upload folders? in the Draft folder of room "([^"]*)"$/')]
+	public function userHasUploadFoldersInDraftFolder(string $user, int $count, string $room): void {
+		$token = FeatureContext::getTokenForIdentifier($room);
+		$draftFolder = $this->ensureDraftFolderViaProbe($user, $token, false);
+
+		$this->currentUser = $user;
+		$this->sendingToDav('PROPFIND', "/$user/$draftFolder", ['Depth' => '1'], '<d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/></d:prop></d:propfind>');
+		$this->theHTTPStatusCodeShouldBe(207);
+
+		// The Draft folder itself is listed as well
+		\PHPUnit\Framework\Assert::assertSame($count + 1, substr_count($this->response->getBody()->getContents(), '<d:collection/>'));
 	}
 
 	/**
@@ -835,6 +864,9 @@ class SharingContext implements Context {
 				if ($key === 'talkMetaData.replyTo' || $key === 'talkMetaData.threadId') {
 					$value = FeatureContext::getMessageIdForText($value);
 				}
+				if ($key === 'talkMetaData.replyToToken') {
+					$value = FeatureContext::getTokenForIdentifier($value);
+				}
 				if (str_starts_with($key, 'talkMetaData.')) {
 					$talkMetaData[substr($key, 13)] = $value;
 				} else {
@@ -851,7 +883,11 @@ class SharingContext implements Context {
 
 		$this->sendingTo('POST', $url);
 
-		$this->lastCreatedShareData = $this->getXmlResponse();
+		// Keep the previous share when no share was created, e.g. on a re-share
+		$response = $this->getXmlResponse();
+		if ((string)$response->data[0]->id !== '') {
+			$this->lastCreatedShareData = $response;
+		}
 	}
 
 	private function sendingTo(string $verb, string $url, ?TableNode $body = null): void {
@@ -1000,7 +1036,7 @@ class SharingContext implements Context {
 		}
 
 		if ($field === 'expiration' && !empty($contentExpected)) {
-			$contentExpected = date('Y-m-d', strtotime($contentExpected)) . ' 00:00:00';
+			$contentExpected = date('Y-m-d', strtotime($contentExpected)) . ' 23:59:59';
 		}
 
 		if ($contentExpected === 'A_NUMBER') {

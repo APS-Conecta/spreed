@@ -9,11 +9,14 @@ declare(strict_types=1);
 namespace OCA\Talk\Controller;
 
 use GuzzleHttp\Exception\ClientException;
+use OCA\Circles\Model\Member;
 use OCA\DAV\CalDAV\TimezoneService;
+use OCA\Talk\AppInfo\Application;
 use OCA\Talk\AuditLog\Operation;
 use OCA\Talk\Authenticator;
 use OCA\Talk\Capabilities;
 use OCA\Talk\Config;
+use OCA\Talk\ConfigLexicon;
 use OCA\Talk\Events\AAttendeeRemovedEvent;
 use OCA\Talk\Events\BeforeRoomsFetchEvent;
 use OCA\Talk\Events\RoomExtendedEvent;
@@ -29,6 +32,7 @@ use OCA\Talk\Exceptions\RoomNotFoundException;
 use OCA\Talk\Exceptions\RoomProperty\CreationException;
 use OCA\Talk\Exceptions\RoomProperty\DefaultPermissionsException;
 use OCA\Talk\Exceptions\RoomProperty\DescriptionException;
+use OCA\Talk\Exceptions\RoomProperty\GuestUploadException;
 use OCA\Talk\Exceptions\RoomProperty\ListableException;
 use OCA\Talk\Exceptions\RoomProperty\LobbyException;
 use OCA\Talk\Exceptions\RoomProperty\MentionPermissionsException;
@@ -47,6 +51,7 @@ use OCA\Talk\Manager;
 use OCA\Talk\Matrix\Service\SendException;
 use OCA\Talk\Matrix\Service\SendService;
 use OCA\Talk\MatterbridgeManager;
+use OCA\Talk\Middleware\Attribute\AllowExternalCallService;
 use OCA\Talk\Middleware\Attribute\FederationSupported;
 use OCA\Talk\Middleware\Attribute\MatrixSupported;
 use OCA\Talk\Middleware\Attribute\RequireLoggedInModeratorParticipant;
@@ -57,6 +62,7 @@ use OCA\Talk\Middleware\Attribute\RequireParticipant;
 use OCA\Talk\Middleware\Attribute\RequireRoom;
 use OCA\Talk\Model\Attendee;
 use OCA\Talk\Model\BreakoutRoom;
+use OCA\Talk\Model\InvitationList;
 use OCA\Talk\Model\Session;
 use OCA\Talk\Model\Thread;
 use OCA\Talk\Participant;
@@ -75,6 +81,7 @@ use OCA\Talk\Service\BanService;
 use OCA\Talk\Service\BreakoutRoomService;
 use OCA\Talk\Service\ChecksumVerificationService;
 use OCA\Talk\Service\ConversationTagService;
+use OCA\Talk\Service\GuestUploadService;
 use OCA\Talk\Service\InvitationService;
 use OCA\Talk\Service\NoteToSelfService;
 use OCA\Talk\Service\ParticipantService;
@@ -105,9 +112,14 @@ use OCP\Calendar\Exceptions\CalendarException;
 use OCP\Calendar\ICreateFromString;
 use OCP\Calendar\IManager as ICalendarManager;
 use OCP\Comments\IComment;
+use OCP\Config\IUserConfig;
+use OCP\Config\ValueType;
 use OCP\EventDispatcher\IEventDispatcher;
+use OCP\Federation\ICloudId;
 use OCP\Federation\ICloudIdManager;
+use OCP\Files\NotFoundException;
 use OCP\Http\Client\IClientService;
+use OCP\IAppConfig as IServerAppConfig;
 use OCP\IConfig;
 use OCP\IGroup;
 use OCP\IGroupManager;
@@ -124,6 +136,7 @@ use OCP\User\Events\UserLiveStatusEvent;
 use OCP\UserStatus\IManager as IUserStatusManager;
 use OCP\UserStatus\IUserStatus;
 use Psr\Log\LoggerInterface;
+use SensitiveParameter;
 
 /**
  * @psalm-import-type TalkCapabilities from ResponseDefinitions
@@ -159,7 +172,10 @@ class RoomController extends AEnvironmentAwareOCSController {
 		private readonly AvatarService $avatarService,
 		private readonly Preloader $sharePreloader,
 		private readonly IConfig $config,
+		private readonly ConfigLexicon $configLexicon,
 		private readonly IAppConfig $appConfig,
+		private readonly IServerAppConfig $serverAppConfig,
+		private readonly IUserConfig $userConfig,
 		private readonly Config $talkConfig,
 		private readonly ICloudIdManager $cloudIdManager,
 		private readonly IPhoneNumberUtil $phoneNumberUtil,
@@ -178,6 +194,7 @@ class RoomController extends AEnvironmentAwareOCSController {
 		private readonly Forced $forcedParameters,
 		private readonly ?string $userId,
 		private readonly SendService $matrixSendService,
+		private readonly GuestUploadService $guestUploadService,
 	) {
 		parent::__construct($appName, $request);
 	}
@@ -186,46 +203,32 @@ class RoomController extends AEnvironmentAwareOCSController {
 	 * @return array{X-Nextcloud-Talk-Hash: string}
 	 */
 	protected function getTalkHashHeader(): array {
-		$values = [
-			$this->config->getSystemValueString('version'),
-			$this->config->getAppValue('spreed', 'installed_version'),
-			json_encode($this->appConfig->getAppValueArray(Config::STUN_SERVERS)),
-			json_encode($this->appConfig->getAppValueArray(Config::TURN_SERVERS)),
-			$this->config->getAppValue('spreed', 'signaling_servers'),
-			$this->config->getAppValue('spreed', 'signaling_ticket_secret'),
-			$this->config->getAppValue('spreed', 'signaling_token_alg', 'ES256'),
-			$this->config->getAppValue('spreed', 'signaling_token_privkey_' . $this->config->getAppValue('spreed', 'signaling_token_alg', 'ES256')),
-			$this->config->getAppValue('spreed', 'signaling_token_pubkey_' . $this->config->getAppValue('spreed', 'signaling_token_alg', 'ES256')),
-			$this->appConfig->getAppValueBool(Config::CALL_RECORDING),
-			json_encode($this->appConfig->getAppValueArray(Config::RECORDING_SERVERS)),
-			json_encode($this->appConfig->getAppValueArray(Config::ALLOWED_GROUPS_TALK)),
-			$this->appConfig->getAppValueInt(Config::ALLOWED_START_CALLS),
-			$this->config->getAppValue('spreed', 'start_calls_groups'),
-			json_encode($this->appConfig->getAppValueArray(Config::ALLOWED_GROUPS_CONVERSATIONS)),
-			$this->appConfig->getAppValueInt(Config::DEFAULT_ROOM_PERMISSIONS),
-			$this->appConfig->getAppValueBool(Config::BREAKOUT_ROOMS_ENABLED),
-			$this->config->getAppValue('spreed', 'federation_enabled'),
-			json_encode($this->appConfig->getAppValueArray(Config::ALLOWED_GROUPS_SIP)),
-			$this->appConfig->getAppValueBool(Config::MATTERBRIDGE_ENABLED),
-			$this->config->getAppValue('spreed', 'sip_bridge_dialin_info'),
-			$this->config->getAppValue('spreed', 'sip_bridge_shared_secret'),
-			$this->appConfig->getAppValueInt(Config::RECORDING_CONSENT),
-			$this->appConfig->getAppValueBool(Config::CALL_RECORDING_TRANSCRIPTION),
-			$this->appConfig->getAppValueBool(Config::CALL_RECORDING_SUMMARY),
-			$this->config->getAppValue('theming', 'cachebuster', '1'),
-			$this->config->getUserValue($this->userId, 'theming', 'userCacheBuster', '0'),
-			$this->config->getAppValue('spreed', 'federation_incoming_enabled'),
-			$this->config->getAppValue('spreed', 'federation_outgoing_enabled'),
-			$this->config->getAppValue('spreed', 'federation_only_trusted_servers'),
-			$this->config->getAppValue('spreed', 'federation_allowed_groups', '[]'),
-			$this->appConfig->getAppValueInt(Config::FEATURE_HINTS_HIDDEN),
-		];
+
+		$values = [];
 
 		if ($this->userId !== null) {
 			$values[] = $this->appConfig->getAppValueInt(Config::EXPERIMENTS_USERS);
-			$values[] = $this->config->getUserValue($this->userId, 'spreed', UserPreference::ATTACHMENT_FOLDER);
+			$values[] = $this->userConfig->getValueString($this->userId, Application::APP_ID, UserPreference::ATTACHMENT_FOLDER);
+			$values[] = $this->userConfig->getValueInt($this->userId, 'theming', 'userCacheBuster');
 		} else {
 			$values[] = $this->appConfig->getAppValueInt(Config::EXPERIMENTS_GUESTS);
+		}
+		$values[] = $this->config->getSystemValueString('version');
+		$values[] = $this->appConfig->getAppValueString('installed_version');
+		$values[] = $this->serverAppConfig->getValueInt('theming', 'cachebuster');
+
+		foreach ($this->configLexicon->getTalkAppConfigs() as $config) {
+			$key = $config->entry->getKey();
+			if ($config->hash && $key !== Config::EXPERIMENTS_USERS && $key !== Config::EXPERIMENTS_GUESTS) {
+				$values[] = match ($config->entry->getValueType()) {
+					ValueType::STRING => $this->appConfig->getAppValueString($key),
+					ValueType::INT => $this->appConfig->getAppValueInt($key),
+					ValueType::BOOL => $this->appConfig->getAppValueBool($key) ? '1' : '0',
+					ValueType::FLOAT => $this->appConfig->getAppValueFloat($key),
+					ValueType::ARRAY => json_encode($this->appConfig->getAppValueArray($key)),
+					default => json_encode($this->appConfig->getAppValueString($key)) // mixed and future types
+				};
+			}
 		}
 
 		return [
@@ -587,27 +590,8 @@ class RoomController extends AEnvironmentAwareOCSController {
 	private function validateSIPBridgeRequest(string $token): bool {
 		$random = $this->request->getHeader('talk-sipbridge-random');
 		$checksum = $this->request->getHeader('talk-sipbridge-checksum');
-		$secret = $this->talkConfig->getSIPSharedSecret();
+		$secret = $this->appConfig->getAppValueString(Config::SIP_BRIDGE_SHARED_SECRET);
 		return $this->checksumVerificationService->validateRequest($random, $checksum, $secret, $token);
-	}
-
-	/**
-	 * Check if the current request is coming from the configured external call service
-	 *
-	 * @param string $owner User ID the external call service wants to act as
-	 * @return bool True if the request is from the external call service and valid
-	 */
-	private function validateExternalCallServiceRequest(string $owner, string $random, string $checksum): bool {
-		if ($owner === '' || !$this->talkConfig->isExternalCallServiceConfigured()) {
-			return false;
-		}
-
-		$secret = $this->talkConfig->getExternalCallServiceSharedSecret();
-		try {
-			return $this->checksumVerificationService->validateRequest($random, $checksum, $secret, $owner);
-		} catch (UnauthorizedException) {
-			return false;
-		}
 	}
 
 	/**
@@ -649,10 +633,8 @@ class RoomController extends AEnvironmentAwareOCSController {
 	 * or `$participants` parameter is supported.
 	 *
 	 * The endpoint can also be used unauthenticated by an external call service
-	 * by signing the request with the configured shared secret via the
-	 * `x-nextcloud-talk-external-service-random` and
-	 * `x-nextcloud-talk-external-service-checksum` headers (SHA256-HMAC of the
-	 * random seed and the `$owner` user ID).
+	 * by signing the request with its private key via the
+	 * `x-nextcloud-talk-external-service-jwt` header.
 	 *
 	 * @param int $roomType Type of the room
 	 * @psalm-param Room::TYPE_* $roomType
@@ -685,7 +667,7 @@ class RoomController extends AEnvironmentAwareOCSController {
 	 * @param ?non-empty-string $avatarColor Background color of the avatar (Only considered when an emoji was provided) (only available with `conversation-creation-all` capability)
 	 * @param array<string, list<string>> $participants List of participants to add grouped by type (only available with `conversation-creation-all` capability)
 	 * @psalm-param TalkInvitationList $participants
-	 * @param string $owner User ID that will be used as actor and made owner of the conversation. Required when the request is authenticated via the `x-nextcloud-talk-external-service-random` and `x-nextcloud-talk-external-service-checksum` headers, otherwise ignored.
+	 * @param string $owner User ID that will be used as actor and made owner of the conversation. Required when the request is authenticated as external call service, otherwise ignored.
 	 * @param ?string $preset Identifier of the preset that was used (only available with `conversation-preset` capability)
 	 * @return DataResponse<Http::STATUS_OK|Http::STATUS_CREATED, TalkRoom, array{}>|DataResponse<Http::STATUS_ACCEPTED, TalkRoomWithInvalidInvitations, array{}>|DataResponse<Http::STATUS_BAD_REQUEST|Http::STATUS_FORBIDDEN|Http::STATUS_NOT_FOUND, array{error: 'avatar'|'classified'|'description'|'invite'|'listable'|'lobby'|'lobby-timer'|'mention-permissions'|'message-expiration'|'name'|'object'|'object-id'|'object-type'|'owner'|'password'|'permissions'|'preset'|'read-only'|'recording-consent'|'sip-enabled'|'type', message?: string}, array{}>|DataResponse<Http::STATUS_UNAUTHORIZED, array{error: 'auth'}, array{}>
 	 *
@@ -698,9 +680,10 @@ class RoomController extends AEnvironmentAwareOCSController {
 	 * 404: User, group or other target to invite was not found
 	 */
 	#[PublicPage]
+	#[OpenAPI]
+	#[OpenAPI(scope: 'external-call')]
 	#[BruteForceProtection(action: 'talkExternalCallServiceSecret')]
-	#[RequestHeader(name: 'x-nextcloud-talk-external-service-random', description: 'Random seed (at least 32 bytes) used together with the owner user ID to generate the SHA256-HMAC request checksum', indirect: true)]
-	#[RequestHeader(name: 'x-nextcloud-talk-external-service-checksum', description: 'SHA256-HMAC checksum over the concatenation of the random seed and the owner user ID, signed with the shared external call service secret, to verify authenticity from the external call service', indirect: true)]
+	#[RequestHeader(name: 'x-nextcloud-talk-external-service-jwt', description: 'ES384 JWT signed with the private key of the external call service, with the claims `iat`, `exp` (at most 60 seconds after `iat`), `jti` (unique, at least 32 characters), `method`, `uri` (request URI including web root and query string, e.g. `/ocs/v2.php/apps/spreed/…`) and `body` (SHA256 hex of the raw request body)', indirect: true)]
 	#[ApiRoute(verb: 'POST', url: '/api/{apiVersion}/room', requirements: [
 		'apiVersion' => '(v4)',
 	])]
@@ -711,6 +694,7 @@ class RoomController extends AEnvironmentAwareOCSController {
 		string $source = '', /* @deprecated */
 		string $objectType = '',
 		string $objectId = '',
+		#[SensitiveParameter]
 		string $password = '',
 		int $readOnly = Room::READ_WRITE,
 		int $listable = Room::LISTABLE_NONE,
@@ -728,14 +712,12 @@ class RoomController extends AEnvironmentAwareOCSController {
 		string $owner = '',
 		?string $preset = null,
 	): DataResponse {
-		$externalServiceRandom = $this->request->getHeader('x-nextcloud-talk-external-service-random');
-		$externalServiceChecksum = $this->request->getHeader('x-nextcloud-talk-external-service-checksum');
-		if ($externalServiceRandom !== '' || $externalServiceChecksum !== '') {
+		if ($this->request->getHeader('x-nextcloud-talk-external-service-jwt') !== '') {
 			if ($owner === '') {
 				return new DataResponse(['error' => 'owner'], Http::STATUS_BAD_REQUEST);
 			}
 
-			if (!$this->validateExternalCallServiceRequest($owner, $externalServiceRandom, $externalServiceChecksum)) {
+			if (!$this->checksumVerificationService->validateExternalCallServiceRequest()) {
 				$response = new DataResponse(['error' => 'auth'], Http::STATUS_UNAUTHORIZED);
 				$response->throttle(['action' => 'talkExternalCallServiceSecret']);
 				return $response;
@@ -743,10 +725,8 @@ class RoomController extends AEnvironmentAwareOCSController {
 
 			$actorUserId = $owner;
 
-			if (!in_array($roomType, [
-				Room::TYPE_GROUP,
-				Room::TYPE_PUBLIC,
-			], true)) {
+			if ($objectType !== Room::OBJECT_TYPE_EXTERNAL_CALL
+				|| !in_array($roomType, [Room::TYPE_GROUP, Room::TYPE_PUBLIC], true)) {
 				return new DataResponse(['error' => CreationException::REASON_OBJECT_TYPE], Http::STATUS_BAD_REQUEST);
 			}
 			$allowInternalTypes = true;
@@ -841,8 +821,7 @@ class RoomController extends AEnvironmentAwareOCSController {
 			$sipEnabled = Webinary::SIP_DISABLED;
 		} elseif ($sipEnabled !== Webinary::SIP_DISABLED
 			&& $this->forcedParameters->getForcedParameter(Parameter::SIP_ENABLED) === null
-			&& (!$this->talkConfig->isSIPConfigured()
-				|| !$this->talkConfig->canUserEnableSIP($user))) {
+			&& (!$this->talkConfig->isSIPConfigured() || !$this->talkConfig->canUserEnableSIP($user))) {
 			if ($sipEnabled === $this->defaultParameters->getParameters()[Parameter::SIP_ENABLED->value]) {
 				// Clients send the administrator configured default value also when the
 				// user did not request SIP themselves, so it is silently disabled instead.
@@ -850,6 +829,25 @@ class RoomController extends AEnvironmentAwareOCSController {
 			} else {
 				return new DataResponse(['error' => CreationException::REASON_SIP_ENABLED], Http::STATUS_FORBIDDEN);
 			}
+		}
+
+		if ($objectType === Room::OBJECT_TYPE_TEAM) {
+			if (!$this->appManager->isEnabledForUser('circles')) {
+				return new DataResponse(['error' => 'object-type'], Http::STATUS_BAD_REQUEST);
+			}
+			try {
+				$circle = $this->participantService->getCircle($objectId, $this->userId);
+			} catch (\Exception) {
+				return new DataResponse(['error' => 'object-id'], Http::STATUS_NOT_FOUND);
+			}
+			$level = $circle->hasInitiator() ? $circle->getInitiator()->getLevel() : Member::LEVEL_NONE;
+
+			if ($circle->getInitiator()->getId() !== '' && $level < Member::LEVEL_ADMIN) {
+				return new DataResponse(['error' => 'owner'], HTTP::STATUS_FORBIDDEN);
+			}
+
+			// The participants are the members of the team, added with the team itself
+			$participants = ['teams' => [$objectId]];
 		}
 
 		$invitationList = $this->invitationService->validateInvitations($participants, $user, isClassified: $isClassified);
@@ -939,6 +937,152 @@ class RoomController extends AEnvironmentAwareOCSController {
 		$data = $this->formatRoom($room, $this->participantService->getParticipant($room, $actorUserId, false));
 		$data['invalidParticipants'] = $invitationList->getInvalidList();
 
+		return new DataResponse($data, Http::STATUS_ACCEPTED);
+	}
+
+	/**
+	 * Synchronize the participants of a conversation with the given list
+	 *
+	 * Only available for the external call service. Participants missing from
+	 * the list are removed (except owners), participants new in the list are added.
+	 *
+	 * @param string $token Token of the room
+	 * @param string $owner User ID of an owner of the conversation that will be used as actor
+	 * @param array<string, list<string>> $participants List of participants the conversation should have grouped by type
+	 * @psalm-param TalkInvitationList $participants
+	 * @return DataResponse<Http::STATUS_OK, TalkRoom, array{}>|DataResponse<Http::STATUS_ACCEPTED, TalkRoomWithInvalidInvitations, array{}>|DataResponse<Http::STATUS_BAD_REQUEST|Http::STATUS_FORBIDDEN|Http::STATUS_NOT_FOUND, array{error: 'owner'|'room'|'room-type'}, array{}>|DataResponse<Http::STATUS_UNAUTHORIZED, array{error: 'auth'}, array{}>
+	 *
+	 * 200: Participants synchronized successfully
+	 * 202: Participants synchronized but not all participants could be added
+	 * 400: Room is not an external call service conversation
+	 * 401: Invalid external call service secret
+	 * 403: Owner is not an owner of the conversation
+	 * 404: Room or owner not found
+	 */
+	#[PublicPage]
+	#[OpenAPI(scope: 'external-call')]
+	#[BruteForceProtection(action: 'talkExternalCallServiceSecret')]
+	#[RequestHeader(name: 'x-nextcloud-talk-external-service-jwt', description: 'ES384 JWT signed with the private key of the external call service, with the claims `iat`, `exp` (at most 60 seconds after `iat`), `jti` (unique, at least 32 characters), `method`, `uri` (request URI including web root and query string, e.g. `/ocs/v2.php/apps/spreed/…`) and `body` (SHA256 hex of the raw request body)', indirect: true)]
+	#[ApiRoute(verb: 'PUT', url: '/api/{apiVersion}/room/{token}/participants', requirements: [
+		'apiVersion' => '(v4)',
+		'token' => '[a-z0-9]{4,30}',
+	])]
+	public function syncParticipants(string $token, string $owner, array $participants = []): DataResponse {
+		if (!$this->checksumVerificationService->validateExternalCallServiceRequest()) {
+			$response = new DataResponse(['error' => 'auth'], Http::STATUS_UNAUTHORIZED);
+			$response->throttle(['action' => 'talkExternalCallServiceSecret']);
+			return $response;
+		}
+
+		$user = $this->userManager->get($owner);
+		if (!$user instanceof IUser) {
+			return new DataResponse(['error' => 'owner'], Http::STATUS_NOT_FOUND);
+		}
+
+		try {
+			$room = $this->manager->getRoomByToken($token);
+			$ownerParticipant = $this->participantService->getParticipant($room, $owner, false);
+		} catch (RoomNotFoundException|ParticipantNotFoundException) {
+			return new DataResponse(['error' => 'room'], Http::STATUS_NOT_FOUND);
+		}
+
+		if (!$ownerParticipant->isOwner()) {
+			return new DataResponse(['error' => 'owner'], Http::STATUS_FORBIDDEN);
+		}
+
+		if ($room->getObjectType() !== Room::OBJECT_TYPE_EXTERNAL_CALL) {
+			return new DataResponse(['error' => 'room-type'], Http::STATUS_BAD_REQUEST);
+		}
+
+		$invitationList = $this->invitationService->validateInvitations($participants, $user, $room);
+
+		// Entries of the raw list are kept as well, so participants are not
+		// removed only because their invitation can not be validated again
+		$keep = [];
+		foreach ($participants['users'] ?? [] as $userId) {
+			$keep[Attendee::ACTOR_USERS . '/' . $userId] = true;
+		}
+		foreach ($participants['federated_users'] ?? [] as $cloudId) {
+			$keep[Attendee::ACTOR_FEDERATED_USERS . '/' . $cloudId] = true;
+		}
+		foreach ($invitationList->getFederatedUsers() as $cloudId) {
+			$keep[Attendee::ACTOR_FEDERATED_USERS . '/' . $cloudId->getId()] = true;
+		}
+		foreach ($participants['groups'] ?? [] as $groupId) {
+			$keep[Attendee::ACTOR_GROUPS . '/' . $groupId] = true;
+		}
+		foreach ($invitationList->getGroup() as $group) {
+			foreach ($group->getUsers() as $groupMember) {
+				$keep[Attendee::ACTOR_USERS . '/' . $groupMember->getUID()] = true;
+			}
+		}
+		foreach ($participants['teams'] ?? [] as $teamId) {
+			$keep[Attendee::ACTOR_CIRCLES . '/' . $teamId] = true;
+		}
+		foreach ($invitationList->getTeams() as $team) {
+			foreach ($team->getInheritedMembers() as $teamMember) {
+				if ($teamMember->getUserType() === Member::TYPE_USER) {
+					$keep[Attendee::ACTOR_USERS . '/' . $teamMember->getUserId()] = true;
+				}
+			}
+		}
+		foreach ($participants['emails'] ?? [] as $email) {
+			$keep[Attendee::ACTOR_EMAILS . '/' . hash('sha256', strtolower($email))] = true;
+		}
+		$keepPhoneNumbers = array_flip(array_merge($participants['phones'] ?? [], array_values($invitationList->getPhoneNumbers())));
+
+		$presentUsers = $presentFederatedUsers = $presentPhoneNumbers = [];
+		foreach ($this->participantService->getParticipantsForRoom($room) as $participant) {
+			$attendee = $participant->getAttendee();
+			if ($participant->isOwner()
+				|| ($attendee->getActorType() === Attendee::ACTOR_USERS && $attendee->getActorId() === MatterbridgeManager::BRIDGE_BOT_USERID)) {
+				continue;
+			}
+
+			if ($attendee->getActorType() === Attendee::ACTOR_PHONES) {
+				if (isset($keepPhoneNumbers[$attendee->getPhoneNumber()])) {
+					$presentPhoneNumbers[$attendee->getPhoneNumber()] = true;
+					continue;
+				}
+			} elseif (!in_array($attendee->getActorType(), [
+				Attendee::ACTOR_USERS,
+				Attendee::ACTOR_FEDERATED_USERS,
+				Attendee::ACTOR_GROUPS,
+				Attendee::ACTOR_CIRCLES,
+				Attendee::ACTOR_EMAILS,
+			], true)) {
+				continue;
+			} elseif (isset($keep[$attendee->getActorType() . '/' . $attendee->getActorId()])) {
+				if ($attendee->getActorType() === Attendee::ACTOR_USERS) {
+					$presentUsers[$attendee->getActorId()] = true;
+				} elseif ($attendee->getActorType() === Attendee::ACTOR_FEDERATED_USERS) {
+					$presentFederatedUsers[$attendee->getActorId()] = true;
+				}
+				continue;
+			}
+
+			$this->participantService->removeAttendee($room, $participant, AAttendeeRemovedEvent::REASON_REMOVED);
+		}
+		$presentUsers[$owner] = true;
+
+		// Users, federated users and phone numbers are not deduplicated when adding
+		$toAdd = new InvitationList();
+		$toAdd->setUserResults(array_diff_key($invitationList->getUsers(), $presentUsers), []);
+		$toAdd->setFederatedUserResults(array_filter($invitationList->getFederatedUsers(), static fn (ICloudId $cloudId): bool => !isset($presentFederatedUsers[$cloudId->getId()])), []);
+		$toAdd->setGroupResults($invitationList->getGroup(), []);
+		$toAdd->setTeamResults($invitationList->getTeams(), []);
+		$toAdd->setEmailResults($invitationList->getEmails(), []);
+		$toAdd->setPhoneNumberResults(array_filter($invitationList->getPhoneNumbers(), static fn (string $phoneNumber): bool => !isset($presentPhoneNumbers[$phoneNumber])), []);
+		if ($toAdd->hasValidInvitations()) {
+			$this->participantService->addInvitationList($room, $toAdd, $user);
+		}
+
+		$data = $this->formatRoom($room, $ownerParticipant);
+		if (!$invitationList->hasInvalidInvitations()) {
+			return new DataResponse($data, Http::STATUS_OK);
+		}
+
+		$data['invalidParticipants'] = $invitationList->getInvalidList();
 		return new DataResponse($data, Http::STATUS_ACCEPTED);
 	}
 
@@ -1095,7 +1239,12 @@ class RoomController extends AEnvironmentAwareOCSController {
 	/**
 	 * Rename a room
 	 *
+	 * The endpoint can also be used unauthenticated by an external call service
+	 * for its own conversations, by signing the request with its private key
+	 * via the `x-nextcloud-talk-external-service-jwt` header.
+	 *
 	 * @param string $roomName New name
+	 * @param string $owner User ID of an owner of the conversation that will be used as actor. Required when the request is authenticated as external call service, otherwise ignored.
 	 * @return DataResponse<Http::STATUS_OK, TalkRoom, array{}>|DataResponse<Http::STATUS_BAD_REQUEST, array{error: 'event'|'type'|'value'}, array{}>|DataResponse<Http::STATUS_BAD_REQUEST|Http::STATUS_FORBIDDEN|Http::STATUS_NOT_FOUND|Http::STATUS_BAD_GATEWAY, array{error: 'account'|'encrypted'|'matrix'|'message'|'permission'}, array{}>
 	 *
 	 * 200: Room renamed successfully
@@ -1104,14 +1253,19 @@ class RoomController extends AEnvironmentAwareOCSController {
 	 * 404: The Matrix room or the linked Matrix account of the user was not found
 	 * 502: The Matrix homeserver rejected the change or could not be reached
 	 */
+	#[AllowExternalCallService]
 	#[MatrixSupported]
 	#[PublicPage]
 	#[RequireModeratorParticipant]
+	#[OpenAPI]
+	#[OpenAPI(scope: 'external-call')]
+	#[BruteForceProtection(action: 'talkExternalCallServiceSecret')]
+	#[RequestHeader(name: 'x-nextcloud-talk-external-service-jwt', description: 'ES384 JWT signed with the private key of the external call service, with the claims `iat`, `exp` (at most 60 seconds after `iat`), `jti` (unique, at least 32 characters), `method`, `uri` (request URI including web root and query string, e.g. `/ocs/v2.php/apps/spreed/…`) and `body` (SHA256 hex of the raw request body)', indirect: true)]
 	#[ApiRoute(verb: 'PUT', url: '/api/{apiVersion}/room/{token}', requirements: [
 		'apiVersion' => '(v4)',
 		'token' => '[a-z0-9]{4,30}',
 	])]
-	public function renameRoom(string $roomName): DataResponse {
+	public function renameRoom(string $roomName, string $owner = ''): DataResponse {
 		if ($this->room->getObjectType() === Room::OBJECT_TYPE_EVENT) {
 			return new DataResponse(['error' => Room::OBJECT_TYPE_EVENT], Http::STATUS_BAD_REQUEST);
 		}
@@ -1495,6 +1649,8 @@ class RoomController extends AEnvironmentAwareOCSController {
 				$result['displayName'] = $participant->getAttendee()->getDisplayName();
 			} elseif ($participant->getAttendee()->getActorType() === Attendee::ACTOR_CIRCLES) {
 				$result['displayName'] = $participant->getAttendee()->getDisplayName();
+			} elseif ($participant->getAttendee()->getActorType() === Attendee::ACTOR_MATRIX) {
+				$result['displayName'] = $participant->getAttendee()->getDisplayName();
 			} elseif ($participant->getAttendee()->getActorType() === Attendee::ACTOR_EMAILS) {
 				if ($participant->getSession() instanceof Session && $participant->getSession()->getLastPing() <= $maxPingAge) {
 					$this->participantService->leaveRoomAsSession($this->room, $participant);
@@ -1555,7 +1711,8 @@ class RoomController extends AEnvironmentAwareOCSController {
 		if ($this->room->getType() === Room::TYPE_ONE_TO_ONE
 			|| $this->room->getType() === Room::TYPE_ONE_TO_ONE_FORMER
 			|| $this->room->getType() === Room::TYPE_NOTE_TO_SELF
-			|| $this->room->getObjectType() === Room::OBJECT_TYPE_VIDEO_VERIFICATION) {
+			|| $this->room->getObjectType() === Room::OBJECT_TYPE_VIDEO_VERIFICATION
+			|| $this->room->getObjectType() === Room::OBJECT_TYPE_TEAM) {
 			return new DataResponse(['error' => 'room-type'], Http::STATUS_BAD_REQUEST);
 		}
 
@@ -1807,6 +1964,11 @@ class RoomController extends AEnvironmentAwareOCSController {
 			return new DataResponse(['error' => 'announcement'], Http::STATUS_BAD_REQUEST);
 		}
 
+		// The participants are the members of the team: they leave the team in the Teams app
+		if ($room->getObjectType() === Room::OBJECT_TYPE_TEAM) {
+			return new DataResponse(['error' => 'room-type'], Http::STATUS_BAD_REQUEST);
+		}
+
 		if ($room->getType() !== Room::TYPE_ONE_TO_ONE && $room->getType() !== Room::TYPE_ONE_TO_ONE_FORMER) {
 			if ($participant->hasModeratorPermissions(false)
 				&& $this->participantService->getNumberOfUsers($room) > 1
@@ -1875,7 +2037,8 @@ class RoomController extends AEnvironmentAwareOCSController {
 			return new DataResponse(['error' => 'participant'], Http::STATUS_NOT_FOUND);
 		}
 
-		if ($this->room->getType() === Room::TYPE_ONE_TO_ONE || $this->room->getType() === Room::TYPE_ONE_TO_ONE_FORMER) {
+		if ($this->room->getType() === Room::TYPE_ONE_TO_ONE || $this->room->getType() === Room::TYPE_ONE_TO_ONE_FORMER
+			|| $this->room->getObjectType() === Room::OBJECT_TYPE_TEAM) {
 			return new DataResponse(['error' => 'room-type'], Http::STATUS_BAD_REQUEST);
 		}
 
@@ -1917,7 +2080,7 @@ class RoomController extends AEnvironmentAwareOCSController {
 		'apiVersion' => '(v4)',
 		'token' => '[a-z0-9]{4,30}',
 	])]
-	public function makePublic(string $password = ''): DataResponse {
+	public function makePublic(#[SensitiveParameter] string $password = ''): DataResponse {
 		if ($this->room->isPreserved()) {
 			return new DataResponse(['error' => 'preserved'], Http::STATUS_FORBIDDEN);
 		}
@@ -2075,6 +2238,63 @@ class RoomController extends AEnvironmentAwareOCSController {
 	}
 
 	/**
+	 * Allow or stop uploads of guests, email guests and users with a quota of 0
+	 *
+	 * Their files are stored in the Guests folder of the moderator who allowed it.
+	 *
+	 * Required capability: `config => attachments => guest-uploads`
+	 *
+	 * @param bool $allowed Whether participants without storage may upload files into the current user's storage
+	 * @return DataResponse<Http::STATUS_OK, TalkRoom, array{}>|DataResponse<Http::STATUS_BAD_REQUEST, array{error: 'breakout-room'|'federated'|'folder'|'matrix'|'storage'|'type'|'unavailable'}, array{}>
+	 *
+	 * 200: Setting updated successfully
+	 * 400: Updating the setting is not possible
+	 */
+	#[NoAdminRequired]
+	#[RequireModeratorParticipant]
+	#[ApiRoute(verb: 'PUT', url: '/api/{apiVersion}/room/{token}/guest-uploads', requirements: [
+		'apiVersion' => '(v4)',
+		'token' => '[a-z0-9]{4,30}',
+	])]
+	public function setGuestUploads(bool $allowed): DataResponse {
+		try {
+			if ($allowed) {
+				$this->guestUploadService->allowUploads($this->participant, $this->room);
+			} else {
+				$this->roomService->setGuestsFolder($this->room, '', 0);
+			}
+		} catch (GuestUploadException $e) {
+			return new DataResponse(['error' => $e->getReason()], Http::STATUS_BAD_REQUEST);
+		}
+
+		return new DataResponse($this->formatRoom($this->room, $this->participant));
+	}
+
+	/**
+	 * Get the moderator whose Guests folder stores uploads of participants without storage
+	 *
+	 * Required capability: `config => attachments => guest-uploads`
+	 *
+	 * @return DataResponse<Http::STATUS_OK, array{owner: string, path: ?string}, array{}>|DataResponse<Http::STATUS_NOT_FOUND, null, array{}>
+	 *
+	 * 200: Display name of the moderator, and the path of the folder in their files when they are the current user
+	 * 404: Guest uploads are off
+	 */
+	#[NoAdminRequired]
+	#[RequireModeratorParticipant]
+	#[ApiRoute(verb: 'GET', url: '/api/{apiVersion}/room/{token}/guest-uploads', requirements: [
+		'apiVersion' => '(v4)',
+		'token' => '[a-z0-9]{4,30}',
+	])]
+	public function getGuestUploads(): DataResponse {
+		try {
+			return new DataResponse($this->guestUploadService->getGuestsFolderLocation($this->room, $this->participant));
+		} catch (NotFoundException) {
+			return new DataResponse(null, Http::STATUS_NOT_FOUND);
+		}
+	}
+
+	/**
 	 * Set a password for a room
 	 *
 	 * @param string $password New password
@@ -2089,7 +2309,7 @@ class RoomController extends AEnvironmentAwareOCSController {
 		'apiVersion' => '(v4)',
 		'token' => '[a-z0-9]{4,30}',
 	])]
-	public function setPassword(string $password): DataResponse {
+	public function setPassword(#[SensitiveParameter] string $password): DataResponse {
 		try {
 			$this->roomService->setPassword($this->room, $password);
 		} catch (PasswordException $e) {
@@ -2332,7 +2552,7 @@ class RoomController extends AEnvironmentAwareOCSController {
 		'apiVersion' => '(v4)',
 		'token' => '[a-z0-9]{4,30}',
 	])]
-	public function joinRoom(string $token, string $password = '', bool $force = true): DataResponse {
+	public function joinRoom(string $token, #[SensitiveParameter] string $password = '', bool $force = true): DataResponse {
 		$sessionId = $this->session->getSessionForRoom($token);
 		$authenticatedEmailGuest = null;
 		if ($this->userId === null && $this->federationAuthenticator->isAuthenticatedEmailGuest()) {
@@ -2350,7 +2570,7 @@ class RoomController extends AEnvironmentAwareOCSController {
 			}
 		} catch (RoomNotFoundException $e) {
 			$response = new DataResponse(null, Http::STATUS_NOT_FOUND);
-			$response->throttle(['token' => $token, 'action' => 'talkRoomToken']);
+			$response->throttle(['token' => $token, 'action' => 'talkRoomToken', IThrottler::UNIQUE_ATTEMPT_IDENTIFIER => $token]);
 			return $response;
 		}
 
@@ -2457,6 +2677,7 @@ class RoomController extends AEnvironmentAwareOCSController {
 			}
 			$this->throttler->resetDelay($this->request->getRemoteAddress(), 'talkRoomPassword', ['token' => $token, 'action' => 'talkRoomPassword']);
 			$this->throttler->resetDelay($this->request->getRemoteAddress(), 'talkRoomToken', ['token' => $token, 'action' => 'talkRoomToken']);
+			$this->throttler->resetDelay($this->request->getRemoteAddress(), 'talkRoomToken', ['token' => $token, 'action' => 'talkRoomToken', IThrottler::UNIQUE_ATTEMPT_IDENTIFIER => $token]);
 		} catch (InvalidPasswordException $e) {
 			$response = new DataResponse([
 				'error' => 'password',
@@ -2465,7 +2686,7 @@ class RoomController extends AEnvironmentAwareOCSController {
 			return $response;
 		} catch (UnauthorizedException $e) {
 			$response = new DataResponse(null, Http::STATUS_NOT_FOUND);
-			$response->throttle(['token' => $token, 'action' => 'talkRoomToken']);
+			$response->throttle(['token' => $token, 'action' => 'talkRoomToken', IThrottler::UNIQUE_ATTEMPT_IDENTIFIER => $token]);
 			return $response;
 		}
 
@@ -2539,7 +2760,7 @@ class RoomController extends AEnvironmentAwareOCSController {
 		'apiVersion' => '(v4)',
 		'token' => '[a-z0-9]{4,30}',
 	])]
-	public function joinFederatedRoom(string $token, ?string $sessionId): DataResponse {
+	public function joinFederatedRoom(string $token, #[SensitiveParameter] ?string $sessionId): DataResponse {
 		if (!$this->federationAuthenticator->isFederationRequest()) {
 			$response = new DataResponse(null, Http::STATUS_NOT_FOUND);
 			$response->throttle(['token' => $token, 'action' => 'talkRoomToken']);
@@ -2602,7 +2823,7 @@ class RoomController extends AEnvironmentAwareOCSController {
 		'apiVersion' => '(v4)',
 		'token' => '[a-z0-9]{4,30}',
 	])]
-	public function verifyDialInPin(string $pin): DataResponse {
+	public function verifyDialInPin(#[SensitiveParameter] string $pin): DataResponse {
 		if (!$this->talkConfig->isSIPConfigured()) {
 			return new DataResponse(null, Http::STATUS_NOT_IMPLEMENTED);
 		}
@@ -2671,7 +2892,7 @@ class RoomController extends AEnvironmentAwareOCSController {
 		try {
 			$entity = $this->phoneService->getAccountToCallForPhoneNumber($phoneNumber);
 		} catch (DoesNotExistException) {
-			$dialoutPrefix = $this->appConfig->getAppValueString('sip_bridge_dialout_prefix', '+');
+			$dialoutPrefix = $this->appConfig->getAppValueString(Config::SIP_BRIDGE_DIALOUT_PREFIX);
 
 			if ($dialoutPrefix === '') {
 				$this->logger->info('No account found for direct dial-in with number: ' . $phoneNumber);
@@ -2680,14 +2901,14 @@ class RoomController extends AEnvironmentAwareOCSController {
 
 			try {
 				// Try to find the number with added dialout prefix as a fallback for old sip-bridges
-				// TODO: Log as error in 26, remove fallback and dialout prefix with 27
+				// TODO: Remove fallback and dialout prefix with 27
 				$entity = $this->phoneService->getAccountToCallForPhoneNumber($dialoutPrefix . $phoneNumber);
 			} catch (DoesNotExistException) {
 				$this->logger->info('No account found for direct dial-in with number: ' . $phoneNumber);
 				return new DataResponse(null, Http::STATUS_NOT_FOUND);
 			}
 
-			$this->logger->warning('Found account for direct dial-in only by adding the dial-out prefix. Please adjust the mapping for number: ' . $phoneNumber);
+			$this->logger->error('Found account for direct dial-in only by adding the dial-out prefix. This fallback will be removed in the next major version. Please adjust the mapping for number: ' . $phoneNumber);
 		}
 
 		$caller = trim($caller);
@@ -2741,7 +2962,7 @@ class RoomController extends AEnvironmentAwareOCSController {
 		'token' => '[a-z0-9]{4,30}',
 	])]
 	public function verifyDialOutNumber(string $number, array $options = []): DataResponse {
-		if (!$this->talkConfig->isSIPConfigured() || !$this->talkConfig->isSIPDialOutEnabled()) {
+		if (!$this->talkConfig->isSIPConfigured() || !$this->appConfig->getAppValueBool(Config::SIP_BRIDGE_DIALOUT)) {
 			return new DataResponse(null, Http::STATUS_NOT_IMPLEMENTED);
 		}
 
@@ -2839,7 +3060,7 @@ class RoomController extends AEnvironmentAwareOCSController {
 		'token' => '[a-z0-9]{4,30}',
 	])]
 	public function rejectedDialOutRequest(string $callId, array $options = []): DataResponse {
-		if (!$this->talkConfig->isSIPConfigured() || !$this->talkConfig->isSIPDialOutEnabled()) {
+		if (!$this->talkConfig->isSIPConfigured() || !$this->appConfig->getAppValueBool(Config::SIP_BRIDGE_DIALOUT)) {
 			return new DataResponse(null, Http::STATUS_NOT_IMPLEMENTED);
 		}
 
@@ -2958,7 +3179,7 @@ class RoomController extends AEnvironmentAwareOCSController {
 		'apiVersion' => '(v4)',
 		'token' => '[a-z0-9]{4,30}',
 	])]
-	public function leaveFederatedRoom(string $token, string $sessionId): DataResponse {
+	public function leaveFederatedRoom(string $token, #[SensitiveParameter] string $sessionId): DataResponse {
 		if (!$this->federationAuthenticator->isFederationRequest()) {
 			$response = new DataResponse(null, Http::STATUS_NOT_FOUND);
 			$response->throttle(['token' => $token, 'action' => 'talkRoomToken']);
@@ -3070,6 +3291,10 @@ class RoomController extends AEnvironmentAwareOCSController {
 	 * @return DataResponse<Http::STATUS_OK, null, array{}>|DataResponse<Http::STATUS_BAD_REQUEST|Http::STATUS_FORBIDDEN|Http::STATUS_NOT_FOUND, array{error: 'actor-type'|'last-moderator'|'moderator'|'participant'|'participant-type'|'room-type'|'self'|'type'}, array{}>|DataResponse<Http::STATUS_BAD_REQUEST|Http::STATUS_FORBIDDEN|Http::STATUS_NOT_FOUND|Http::STATUS_BAD_GATEWAY, array{error: 'account'|'encrypted'|'matrix'|'message'|'permission'}, array{}>
 	 */
 	protected function changeParticipantType(int $attendeeId, bool $promote, int $participantType = 0): DataResponse {
+		if ($this->room->getObjectType() === Room::OBJECT_TYPE_TEAM) {
+			return new DataResponse(['error' => 'room-type'], Http::STATUS_BAD_REQUEST);
+		}
+
 		try {
 			$targetParticipant = $this->participantService->getParticipantByAttendeeId($this->room, $attendeeId);
 		} catch (ParticipantNotFoundException) {
@@ -3774,5 +3999,55 @@ class RoomController extends AEnvironmentAwareOCSController {
 		}
 
 		return ['url' => $url, 'status' => Http::STATUS_OK];
+	}
+
+	/**
+	 * Mute chat notifications in a conversation until a specific time.
+	 * Does not alter notification settings for the attendee.
+	 *
+	 * Required capability: `mute-conversations`
+	 *
+	 * @param int $muteUntil Unix timestamp until notifications are muted
+	 * @return DataResponse<Http::STATUS_OK, TalkRoom, array{}>|DataResponse<Http::STATUS_BAD_REQUEST, array{error: 'mute-until'}, array{}>
+	 *
+	 * 200: Conversation muted
+	 * 400: Timestamp is in the past
+	 */
+	#[NoAdminRequired]
+	#[FederationSupported]
+	#[RequireLoggedInParticipant]
+	#[ApiRoute(verb: 'POST', url: '/api/{apiVersion}/room/{token}/mute', requirements: [
+		'apiVersion' => '(v4)',
+		'token' => '[a-z0-9]{4,30}',
+	])]
+	public function muteConversation(int $muteUntil): DataResponse {
+		if ($muteUntil <= $this->timeFactory->getTime()) {
+			return new DataResponse(['error' => 'mute-until'], Http::STATUS_BAD_REQUEST);
+		}
+
+		$this->participantService->setMuteUntil($this->participant, $muteUntil);
+		return new DataResponse($this->formatRoom($this->room, $this->participant));
+	}
+
+	/**
+	 * Unmute chat notifications in a conversation, when they were muted before.
+	 * Does not alter notification settings for the attendee.
+	 *
+	 * Required capability: `mute-conversations`
+	 *
+	 * @return DataResponse<Http::STATUS_OK, TalkRoom, array{}>
+	 *
+	 * 200: Conversation unmuted
+	 */
+	#[NoAdminRequired]
+	#[FederationSupported]
+	#[RequireLoggedInParticipant]
+	#[ApiRoute(verb: 'DELETE', url: '/api/{apiVersion}/room/{token}/mute', requirements: [
+		'apiVersion' => '(v4)',
+		'token' => '[a-z0-9]{4,30}',
+	])]
+	public function unmuteConversation(): DataResponse {
+		$this->participantService->setMuteUntil($this->participant, 0);
+		return new DataResponse($this->formatRoom($this->room, $this->participant));
 	}
 }

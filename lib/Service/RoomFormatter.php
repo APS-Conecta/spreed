@@ -11,6 +11,8 @@ namespace OCA\Talk\Service;
 use OCA\Talk\Chat\ChatManager;
 use OCA\Talk\Chat\MessageParser;
 use OCA\Talk\Config;
+use OCA\Talk\Matrix\Client\Util\Identifier;
+use OCA\Talk\Matrix\Model\MatrixRoomMapper;
 use OCA\Talk\Model\Attendee;
 use OCA\Talk\Model\BreakoutRoom;
 use OCA\Talk\Model\Session;
@@ -54,6 +56,8 @@ class RoomFormatter {
 		private readonly ProxyCacheMessageService $pcmService,
 		private readonly IL10N $l10n,
 		private readonly ThreadService $threadService,
+		private readonly GuestUploadService $guestUploadService,
+		private readonly MatrixRoomMapper $matrixRoomMapper,
 		private readonly ?string $userId,
 	) {
 	}
@@ -154,6 +158,7 @@ class RoomFormatter {
 			'breakoutRoomStatus' => BreakoutRoom::STATUS_STOPPED,
 			'recordingConsent' => $this->talkConfig->recordingConsentRequired() === RecordingService::CONSENT_REQUIRED_OPTIONAL ? $room->getRecordingConsent() : $this->talkConfig->recordingConsentRequired(),
 			'mentionPermissions' => Room::MENTION_PERMISSIONS_EVERYONE,
+			'guestUploads' => false,
 			'liveTranscriptionLanguageId' => '',
 			'lastPinnedId' => 0,
 			'hiddenPinnedId' => 0,
@@ -163,6 +168,7 @@ class RoomFormatter {
 			'tagIds' => [],
 			'hasScheduledMessages' => 0,
 			'attributes' => 0,
+			'muteUntil' => 0,
 		];
 
 		if ($room->isClassified()) {
@@ -251,6 +257,7 @@ class RoomFormatter {
 			'breakoutRoomMode' => $room->getBreakoutRoomMode(),
 			'breakoutRoomStatus' => $room->getBreakoutRoomStatus(),
 			'mentionPermissions' => $room->getMentionPermissions(),
+			'guestUploads' => $room->getGuestsFolderOwner() !== '' && $this->guestUploadService->isAvailable(),
 			'liveTranscriptionLanguageId' => $room->getLiveTranscriptionLanguageId(),
 			'isArchived' => $attendee->isArchived(),
 			'isImportant' => $attendee->isImportant(),
@@ -259,6 +266,7 @@ class RoomFormatter {
 			'lastPinnedId' => $room->getLastPinnedId(),
 			'hiddenPinnedId' => $attendee->getHiddenPinnedId(),
 			'attributes' => $room->getAttributes(),
+			'muteUntil' => $attendee->getMuteUntil(),
 		]);
 
 		if ($currentParticipant->getAttendee()->getReadPrivacy() === Participant::PRIVACY_PUBLIC) {
@@ -342,9 +350,10 @@ class RoomFormatter {
 					&& $room->getObjectType() !== Room::OBJECT_TYPE_MATRIX
 					&& $currentParticipant->hasModeratorPermissions(false);
 				$roomData['canLeaveConversation'] = $room->getType() !== Room::TYPE_NOTE_TO_SELF
+					&& $room->getObjectType() !== 'team'
 					&& (!$room->isAnnouncement() || $currentParticipant->hasModeratorPermissions(false));
 
-				if ($this->appConfig->getAppValueBool('delete_one_to_one_conversations')
+				if ($this->appConfig->getAppValueBool(Config::DELETE_ONE_TO_ONE_CONVERSATIONS)
 					&& in_array($room->getType(), [Room::TYPE_ONE_TO_ONE, Room::TYPE_ONE_TO_ONE_FORMER], true)) {
 					$roomData['canDeleteConversation'] = true;
 					$roomData['canLeaveConversation'] = false;
@@ -376,6 +385,16 @@ class RoomFormatter {
 		if ($room->isFederatedConversation()) {
 			$roomData['remoteServer'] = $room->getRemoteServer();
 			$roomData['remoteToken'] = $room->getRemoteToken();
+		}
+
+		if ($room->getObjectType() === Room::OBJECT_TYPE_MATRIX) {
+			try {
+				$matrixRoom = $this->matrixRoomMapper->getById($room->getObjectId());
+				// Room ids of room version 12 and later no longer contain the server name
+				$roomData['matrixServer'] = Identifier::serverName($matrixRoom->getMatrixRoomId())
+					?: Identifier::serverName($matrixRoom->getCreator() ?? '');
+			} catch (DoesNotExistException) {
+			}
 		}
 
 		if ($room->getLobbyState() === Webinary::LOBBY_NON_MODERATORS

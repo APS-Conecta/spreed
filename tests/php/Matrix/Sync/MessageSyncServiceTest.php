@@ -17,19 +17,22 @@ use OCA\Talk\Matrix\Model\EventMap;
 use OCA\Talk\Matrix\Model\EventMapMapper;
 use OCA\Talk\Matrix\Model\MatrixMember;
 use OCA\Talk\Matrix\Model\MatrixRoom;
+use OCA\Talk\Matrix\Service\CryptoService;
+use OCA\Talk\Matrix\Service\MediaService;
 use OCA\Talk\Matrix\Sync\MessageSyncService;
 use OCA\Talk\Model\Attendee;
+use OCA\Talk\Model\Message;
 use OCA\Talk\Participant;
 use OCA\Talk\Room;
+use OCA\Talk\Service\AttachmentService;
 use OCA\Talk\Service\ParticipantService;
 use OCA\Talk\Service\ThreadService;
 use OCP\AppFramework\Utility\ITimeFactory;
 use OCP\Comments\IComment;
 use OCP\Comments\ICommentsManager;
 use OCP\Comments\NotFoundException;
+use OCP\Files\File;
 use OCP\IL10N;
-use OCP\IURLGenerator;
-use OCP\Security\ICrypto;
 use PHPUnit\Framework\MockObject\MockObject;
 use Psr\Log\LoggerInterface;
 use Test\TestCase;
@@ -47,6 +50,9 @@ class MessageSyncServiceTest extends TestCase {
 	private array $comments = [];
 	private ThreadService&MockObject $threadService;
 	private EventMapMapper&MockObject $eventMapMapper;
+	private CryptoService&MockObject $cryptoService;
+	private MediaService&MockObject $mediaService;
+	private AttachmentService&MockObject $attachmentService;
 	private MessageSyncService $service;
 
 	protected function setUp(): void {
@@ -77,18 +83,16 @@ class MessageSyncServiceTest extends TestCase {
 			return $eventMap?->getMatrixRoomId() === $matrixRoomId ? $eventMap : null;
 		});
 
+		$this->cryptoService = $this->createMock(CryptoService::class);
 		$timeFactory = $this->createMock(ITimeFactory::class);
 		$timeFactory->method('getDateTime')->willReturnCallback(static fn (string $time): \DateTime => new \DateTime($time));
-		$urlGenerator = $this->createMock(IURLGenerator::class);
-		$urlGenerator->method('linkToRouteAbsolute')->willReturnCallback(static fn (string $route, array $parameters): string => 'https://cloud.example/' . $route . '/' . $parameters['id']);
 		$l = $this->createMock(IL10N::class);
 		$l->method('t')->willReturnArgument(0);
-
-		$crypto = $this->createMock(ICrypto::class);
-		$crypto->method('encrypt')->willReturnCallback(static fn (string $plain): string => 'encrypted:' . $plain);
+		$this->mediaService = $this->createMock(MediaService::class);
+		$this->attachmentService = $this->createMock(AttachmentService::class);
 
 		$this->room = $this->createMock(Room::class);
-		$this->matrixRoom = MatrixRoom::fromRow(['id' => '100', 'room_id' => 23, 'matrix_room_id' => '!room:example.org']);
+		$this->matrixRoom = MatrixRoom::fromRow(['id' => '100', 'account_id' => '7', 'room_id' => 23, 'matrix_room_id' => '!room:example.org']);
 
 		$this->service = new MessageSyncService(
 			$this->chatManager,
@@ -96,10 +100,11 @@ class MessageSyncServiceTest extends TestCase {
 			$this->commentsManager,
 			$this->participantService,
 			$this->threadService,
-			$crypto,
+			$this->mediaService,
+			$this->attachmentService,
 			$eventMapMapper,
+			$this->cryptoService,
 			$timeFactory,
-			$urlGenerator,
 			$l,
 			$this->createMock(LoggerInterface::class),
 		);
@@ -140,6 +145,13 @@ class MessageSyncServiceTest extends TestCase {
 		$this->eventMaps[$eventId] = $eventMap;
 	}
 
+	private function storedFile(int $id, string $mimeType): File&MockObject {
+		$file = $this->createMock(File::class);
+		$file->method('getId')->willReturn($id);
+		$file->method('getMimeType')->willReturn($mimeType);
+		return $file;
+	}
+
 	private static function event(string $eventId, string $type, array $content, string $sender = '@bob:example.org', ?string $redacts = null): Event {
 		return new Event($eventId, $type, $sender, $content, null, 1791460800000, $redacts);
 	}
@@ -147,14 +159,45 @@ class MessageSyncServiceTest extends TestCase {
 	/**
 	 * @param list<Event> $timeline
 	 */
-	private function apply(array $timeline, bool $silent = false): int {
+	private function apply(array $timeline, bool $silent = false, bool $skipFailingEvents = false): int {
 		$members = [
 			'@bob:example.org' => MatrixMember::fromRow(['mxid' => '@bob:example.org', 'membership' => 'join', 'display_name' => 'Bob']),
 		];
 		$accounts = [
 			'@alice:example.org' => Account::fromRow(['id' => '7', 'user_id' => 'alice', 'mxid' => '@alice:example.org']),
 		];
-		return $this->service->apply($this->room, $this->matrixRoom, $timeline, $members, $accounts, $silent);
+		return $this->service->apply($this->room, $this->matrixRoom, $timeline, $members, $accounts, $silent, $skipFailingEvents);
+	}
+
+	public function testFailingEventIsUnclaimedAndStopsTheRoom(): void {
+		$this->chatManager->expects(self::once())
+			->method('sendMessage')
+			->willThrowException(new \RuntimeException('Database error'));
+		$this->eventMapMapper->expects(self::once())
+			->method('delete')
+			->with(self::callback(fn (EventMap $eventMap): bool => $eventMap === $this->eventMaps['$1']));
+
+		$this->expectException(\RuntimeException::class);
+		$this->apply([
+			self::event('$1', 'm.room.message', ['msgtype' => 'm.text', 'body' => 'First']),
+			self::event('$2', 'm.room.message', ['msgtype' => 'm.text', 'body' => 'Second']),
+		]);
+	}
+
+	public function testFailingEventIsSkippedWhenAsked(): void {
+		$this->chatManager->expects(self::exactly(2))
+			->method('sendMessage')
+			->willReturnCallback(fn (Room $room, ?Participant $participant, string $actorType, string $actorId, string $message): IComment => $message === 'First'
+				? throw new \RuntimeException('Broken event')
+				: $this->comment(12));
+		$this->eventMapMapper->expects(self::never())->method('delete');
+
+		self::assertSame(1, $this->apply([
+			self::event('$1', 'm.room.message', ['msgtype' => 'm.text', 'body' => 'First']),
+			self::event('$2', 'm.room.message', ['msgtype' => 'm.text', 'body' => 'Second']),
+		], false, true));
+		self::assertNull($this->eventMaps['$1']->getCommentId(), 'The skipped event stays claimed');
+		self::assertSame(12, $this->eventMaps['$2']->getCommentId());
 	}
 
 	public function testMessage(): void {
@@ -231,36 +274,185 @@ class MessageSyncServiceTest extends TestCase {
 		]));
 		self::assertSame(['* Bob waves', 'Encrypted message, waiting for the key to decrypt it'], $messages);
 		self::assertSame('session', $this->eventMaps['$encrypted']->getMegolmSession());
+		self::assertSame(1791460800000, $this->eventMaps['$encrypted']->getOriginServerTs(), 'Kept to date the event once decrypted');
 		self::assertSame(['algorithm' => 'm.megolm.v1.aes-sha2', 'ciphertext' => 'abc', 'session_id' => 'session'], json_decode((string)$this->eventMaps['$encrypted']->getCiphertext(), true));
 		self::assertNull($this->eventMaps['$emote']->getCiphertext());
 	}
 
-	public function testEncryptedReactionWithoutKeyIsSkipped(): void {
+	public function testPlaceholderShowsWhyTheKeyWasWithheld(): void {
+		$this->cryptoService->method('getWithheldCode')->with('7', '!room:example.org', 'session', '@bob:example.org')->willReturn('m.unauthorised');
+		$this->chatManager->expects(self::once())
+			->method('sendMessage')
+			->with($this->room, null, Attendee::ACTOR_MATRIX, '@bob:example.org', 'Encrypted message from before you joined, it can\'t be decrypted')
+			->willReturn($this->comment(11));
+
+		self::assertSame(1, $this->apply([self::event('$encrypted', 'm.room.encrypted', ['algorithm' => 'm.megolm.v1.aes-sha2', 'ciphertext' => 'abc', 'session_id' => 'session'])]));
+	}
+
+	public function testWithheldKeyUpdatesPlaceholder(): void {
+		$placeholder = $this->comment(11);
+		$this->mapped('$secret', 11);
+		$placeholder->expects(self::once())->method('setMessage')->with('Encrypted message, the sender blocked this device');
+		$this->commentsManager->expects(self::once())->method('save')->with($placeholder);
+
+		$this->service->updatePlaceholder($this->eventMaps['$secret'], 'm.blacklisted');
+	}
+
+	public function testWithheldKeyDoesNotReplaceAnEdit(): void {
+		$placeholder = $this->comment(11);
+		$placeholder->method('getMetaData')->willReturn([Message::METADATA_LAST_EDITED_TIME => 1791460800]);
+		$this->mapped('$secret', 11);
+		$this->commentsManager->expects(self::never())->method('save');
+
+		$this->service->updatePlaceholder($this->eventMaps['$secret'], 'm.blacklisted');
+	}
+
+	public function testEncryptedReactionWithoutKeyWaitsWithoutPlaceholder(): void {
 		$this->chatManager->expects(self::never())->method('sendMessage');
 
 		self::assertSame(0, $this->apply([self::event('$reaction', 'm.room.encrypted', [
 			'algorithm' => 'm.megolm.v1.aes-sha2',
 			'ciphertext' => 'abc',
+			'session_id' => 'session',
 			'm.relates_to' => ['rel_type' => 'm.annotation', 'event_id' => '$parent'],
 		])]));
-		self::assertArrayNotHasKey('$reaction', $this->eventMaps);
+		self::assertNotNull($this->eventMaps['$reaction']->getCiphertext());
+		self::assertNull($this->eventMaps['$reaction']->getCommentId());
+	}
+
+	public function testRedactedEncryptedEventGetsNoPlaceholder(): void {
+		$this->chatManager->expects(self::never())->method('sendMessage');
+
+		self::assertSame(0, $this->apply([self::event('$redacted', 'm.room.encrypted', [])]));
+		self::assertNull($this->eventMaps['$redacted']->getCiphertext(), 'Not waiting for a key');
+		self::assertNull($this->eventMaps['$redacted']->getMegolmSession());
+	}
+
+	public function testEncryptedReferenceGetsNoPlaceholder(): void {
+		$this->chatManager->expects(self::never())->method('sendMessage');
+
+		self::assertSame(0, $this->apply([self::event('$vote', 'm.room.encrypted', [
+			'algorithm' => 'm.megolm.v1.aes-sha2',
+			'ciphertext' => 'abc',
+			'session_id' => 'session',
+			'm.relates_to' => ['rel_type' => 'm.reference', 'event_id' => '$poll'],
+		])]));
+		self::assertNull($this->eventMaps['$vote']->getCommentId());
+	}
+
+	public function testReactionIsAppliedOnceDecrypted(): void {
+		$this->comment(11);
+		$this->mapped('$parent', 11);
+		$this->mapped('$reaction', 0);
+		$eventMap = $this->eventMaps['$reaction'];
+		$eventMap->setCommentId(null);
+		$eventMap->setCiphertext('{}');
+		$this->reactionManager->expects(self::once())
+			->method('addReactionMessage')
+			->with($this->room, Attendee::ACTOR_MATRIX, '@bob:example.org', 'Bob', 11, '👍')
+			->willReturn($this->comment(12, ChatManager::VERB_REACTION));
+		$event = self::event('$reaction', 'm.room.encrypted', ['m.relates_to' => ['rel_type' => 'm.annotation', 'event_id' => '$parent', 'key' => '👍']])
+			->withDecryptedContent('m.reaction', [], 'session', 7, 'senderkey', true);
+
+		$this->service->applyDecrypted($this->room, $this->matrixRoom, $eventMap, $event, [], []);
+
+		self::assertNull($eventMap->getCiphertext());
+		self::assertSame(12, $eventMap->getCommentId(), 'A later redaction removes the reaction');
+	}
+
+	public function testEditIsAppliedOnceDecrypted(): void {
+		$original = $this->comment(11);
+		$this->mapped('$original', 11);
+		$this->mapped('$edit', 0);
+		$eventMap = $this->eventMaps['$edit'];
+		$eventMap->setCommentId(null);
+		$eventMap->setCiphertext('{}');
+		$this->chatManager->expects(self::once())
+			->method('editMessage')
+			->with($this->room, $original, self::anything(), self::anything(), 'Fixed typo')
+			->willReturn($this->comment(12, ChatManager::VERB_SYSTEM));
+		$this->chatManager->expects(self::never())->method('sendMessage');
+		$event = self::event('$edit', 'm.room.encrypted', ['m.relates_to' => ['rel_type' => 'm.replace', 'event_id' => '$original']])
+			->withDecryptedContent('m.room.message', [
+				'msgtype' => 'm.text',
+				'body' => '* Fixed typo',
+				'm.new_content' => ['msgtype' => 'm.text', 'body' => 'Fixed typo'],
+			], 'session', 7, 'senderkey', true);
+
+		$this->service->applyDecrypted($this->room, $this->matrixRoom, $eventMap, $event, [], []);
+	}
+
+	public function testDecryptedEditIsNoNewMessage(): void {
+		$original = $this->comment(11);
+		$this->mapped('$original', 11);
+		$this->chatManager->expects(self::never())->method('sendMessage');
+		$this->chatManager->expects(self::once())
+			->method('editMessage')
+			->with($this->room, $original, self::anything(), self::anything(), 'Fixed typo')
+			->willReturn($this->comment(12, ChatManager::VERB_SYSTEM));
+		$event = self::event('$edit', 'm.room.encrypted', ['m.relates_to' => ['rel_type' => 'm.replace', 'event_id' => '$original']])
+			->withDecryptedContent('m.room.message', [
+				'msgtype' => 'm.text',
+				'body' => '* Fixed typo',
+				'm.new_content' => ['msgtype' => 'm.text', 'body' => 'Fixed typo'],
+			], 'session', 7, 'senderkey', true);
+
+		self::assertSame(0, $this->apply([$event]));
+	}
+
+	public function testRelationInsideEncryptedPayloadIsIgnored(): void {
+		$this->comment(11);
+		$this->mapped('$original', 11);
+		$this->chatManager->expects(self::never())->method('editMessage');
+		$this->chatManager->expects(self::once())->method('sendMessage')->willReturn($this->comment(12));
+		$event = self::event('$message', 'm.room.encrypted', [])
+			->withDecryptedContent('m.room.message', [
+				'msgtype' => 'm.text',
+				'body' => 'Hidden edit',
+				'm.new_content' => ['msgtype' => 'm.text', 'body' => 'Hidden edit'],
+				'm.relates_to' => ['rel_type' => 'm.replace', 'event_id' => '$original'],
+			], 'session', 7, 'senderkey', true);
+
+		self::assertSame(1, $this->apply([$event]));
 	}
 
 	public function testDecryptedMessage(): void {
 		$this->chatManager->expects(self::once())->method('sendMessage')->willReturn($this->comment(11));
-		$event = self::event('$secret', 'm.room.encrypted', [])->withDecryptedContent('m.room.message', ['msgtype' => 'm.text', 'body' => 'Secret'], 'session', 7);
+		$event = self::event('$secret', 'm.room.encrypted', [])->withDecryptedContent('m.room.message', ['msgtype' => 'm.text', 'body' => 'Secret'], 'session', 7, 'senderkey', true);
 
 		self::assertSame(1, $this->apply([$event]));
 		self::assertSame('m.room.message', $this->eventMaps['$secret']->getEventType());
 		self::assertSame('session', $this->eventMaps['$secret']->getMegolmSession());
 		self::assertSame(7, $this->eventMaps['$secret']->getMegolmIndex());
+		self::assertSame('senderkey', $this->eventMaps['$secret']->getMegolmSenderKey());
+		self::assertTrue($this->eventMaps['$secret']->getAuthenticated());
 		self::assertNull($this->eventMaps['$secret']->getCiphertext());
 	}
 
 	public function testReplayedMessageIsSkipped(): void {
-		$this->eventMapMapper->method('isMegolmIndexUsed')->with('100', '$replay', 'session', 7)->willReturn(true);
+		$this->eventMapMapper->method('isMegolmIndexUsed')->with('100', '$replay', '@bob:example.org', 'session', 7)->willReturn(true);
 		$this->chatManager->expects(self::never())->method('sendMessage');
-		$event = self::event('$replay', 'm.room.encrypted', [])->withDecryptedContent('m.room.message', ['msgtype' => 'm.text', 'body' => 'Secret'], 'session', 7);
+		$event = self::event('$replay', 'm.room.encrypted', [])->withDecryptedContent('m.room.message', ['msgtype' => 'm.text', 'body' => 'Secret'], 'session', 7, 'senderkey', true);
+
+		self::assertSame(0, $this->apply([$event]));
+	}
+
+	public function testIndexUsedByAnotherUserIsNoReplay(): void {
+		// Mallory reposted the ciphertext of Bob, decrypted with the copy of the session that her device shared
+		$this->eventMapMapper->method('isMegolmIndexUsed')->willReturnCallback(
+			static fn (string $matrixRoomId, string $eventId, string $sender, string $megolmSession, int $megolmIndex): bool => $sender === '@mallory:example.org',
+		);
+		$this->chatManager->expects(self::once())->method('sendMessage')->willReturn($this->comment(11));
+		$event = self::event('$original', 'm.room.encrypted', [])->withDecryptedContent('m.room.message', ['msgtype' => 'm.text', 'body' => 'Secret'], 'session', 7, 'bobkey', true);
+
+		self::assertSame(1, $this->apply([$event]));
+	}
+
+	public function testIndexUsedWithAnotherCopyOfTheSameUserIsReplay(): void {
+		// A second copy of the session bound to Bob, e.g. from the key backup under another device of Bob
+		$this->eventMapMapper->method('isMegolmIndexUsed')->with('100', '$replay', '@bob:example.org', 'session', 7)->willReturn(true);
+		$this->chatManager->expects(self::never())->method('sendMessage');
+		$event = self::event('$replay', 'm.room.encrypted', [])->withDecryptedContent('m.room.message', ['msgtype' => 'm.text', 'body' => 'Secret'], 'session', 7, 'otherkey', false);
 
 		self::assertSame(0, $this->apply([$event]));
 	}
@@ -273,23 +465,65 @@ class MessageSyncServiceTest extends TestCase {
 		$this->eventMapMapper->expects(self::once())->method('update')->with($eventMap);
 		$this->chatManager->expects(self::once())
 			->method('editMessage')
-			->with($this->room, $placeholder, self::isInstanceOf(Participant::class), self::anything(), 'Secret');
-		$event = self::event('$secret', 'm.room.encrypted', [])->withDecryptedContent('m.room.message', ['msgtype' => 'm.text', 'body' => 'Secret'], 'session', 7);
+			->with($this->room, $placeholder, self::isInstanceOf(Participant::class), self::callback(static fn (\DateTime $time): bool => $time->getTimestamp() === 1791460800), 'Secret');
+		$event = self::event('$secret', 'm.room.encrypted', [])->withDecryptedContent('m.room.message', ['msgtype' => 'm.text', 'body' => 'Secret'], 'session', 7, 'senderkey', false);
 
 		$this->service->applyDecrypted($this->room, $this->matrixRoom, $eventMap, $event, [], []);
 
 		self::assertNull($eventMap->getCiphertext());
 		self::assertSame(7, $eventMap->getMegolmIndex());
+		self::assertSame('senderkey', $eventMap->getMegolmSenderKey());
+		self::assertFalse($eventMap->getAuthenticated(), 'Decrypted with a forwarded or backed up key');
+	}
+
+	public function testEditedPlaceholderIsNotReplacedByDecryptedOriginal(): void {
+		$placeholder = $this->comment(11);
+		$placeholder->method('getMetaData')->willReturn([Message::METADATA_LAST_EDITED_TIME => 1791460800]);
+		$this->mapped('$secret', 11);
+		$eventMap = $this->eventMaps['$secret'];
+		$eventMap->setCiphertext('{}');
+		$this->chatManager->expects(self::never())->method('editMessage');
+		$this->commentsManager->expects(self::never())->method('save');
+		$event = self::event('$secret', 'm.room.encrypted', [])->withDecryptedContent('m.room.message', ['msgtype' => 'm.text', 'body' => 'Typo'], 'session', 7, 'senderkey', true);
+
+		$this->service->applyDecrypted($this->room, $this->matrixRoom, $eventMap, $event, [], []);
+
+		self::assertNull($eventMap->getCiphertext());
+	}
+
+	public function testPlaceholderOfEventThatIsNotMirroredIsDeleted(): void {
+		$placeholder = $this->comment(11);
+		$this->mapped('$call', 11);
+		$this->chatManager->expects(self::once())
+			->method('deleteMessage')
+			->with($this->room, $placeholder, self::isInstanceOf(Participant::class), self::anything());
+		$this->chatManager->expects(self::never())->method('editMessage');
+		$event = self::event('$call', 'm.room.encrypted', [])->withDecryptedContent('m.call.invite', ['call_id' => '1'], 'session', 7, 'senderkey', true);
+
+		$this->service->applyDecrypted($this->room, $this->matrixRoom, $this->eventMaps['$call'], $event, [], []);
+	}
+
+	public function testPlaceholderOfFormerMemberIsRemoved(): void {
+		$this->comment(11, actorId: '@carol:example.org');
+		$this->mapped('$call', 11, '@carol:example.org');
+		$this->chatManager->expects(self::never())->method('deleteMessage');
+		$this->commentsManager->expects(self::once())->method('delete')->with('11');
+		$event = self::event('$call', 'm.room.encrypted', [], '@carol:example.org')->withDecryptedContent('m.call.invite', ['call_id' => '1'], 'session', 7, 'senderkey', true);
+
+		$this->service->applyDecrypted($this->room, $this->matrixRoom, $this->eventMaps['$call'], $event, [], []);
 	}
 
 	public function testPlaceholderIsReplacedByDecryptedAttachment(): void {
 		$placeholder = $this->comment(11);
 		$this->mapped('$secret', 11);
 		$placeholder->expects(self::once())->method('setVerb')->with(ChatManager::VERB_OBJECT_SHARED);
-		$placeholder->expects(self::once())->method('setMessage')->with(self::stringContains('"objectType":"highlight"'));
+		$message = ['message' => 'file_shared', 'parameters' => ['fileId' => '42', 'metaData' => ['mimeType' => 'image/jpeg']]];
+		$placeholder->expects(self::once())->method('setMessage')->with(json_encode($message));
 		$this->commentsManager->expects(self::once())->method('save')->with($placeholder);
+		$this->mediaService->method('store')->willReturn($this->storedFile(42, 'image/jpeg'));
+		$this->attachmentService->expects(self::once())->method('createAttachmentEntry')->with($this->room, $placeholder, 'file_shared', $message['parameters']);
 		$this->chatManager->expects(self::never())->method('editMessage');
-		$event = self::event('$secret', 'm.room.encrypted', [])->withDecryptedContent('m.room.message', ['msgtype' => 'm.image', 'body' => 'cat.jpg', 'url' => 'mxc://example.org/abc'], 'session', 7);
+		$event = self::event('$secret', 'm.room.encrypted', [])->withDecryptedContent('m.room.message', ['msgtype' => 'm.image', 'body' => 'cat.jpg', 'url' => 'mxc://example.org/abc'], 'session', 7, 'senderkey', true);
 
 		$this->service->applyDecrypted($this->room, $this->matrixRoom, $this->eventMaps['$secret'], $event, [], []);
 	}
@@ -320,6 +554,59 @@ class MessageSyncServiceTest extends TestCase {
 			'm.new_content' => ['msgtype' => 'm.text', 'body' => 'Fixed typo', 'format' => 'org.matrix.custom.html', 'formatted_body' => 'Fixed <b>typo</b>'],
 			'm.relates_to' => ['rel_type' => 'm.replace', 'event_id' => '$original'],
 		])]));
+	}
+
+	public function testOlderEditDecryptedLateIsIgnored(): void {
+		$original = $this->comment(11);
+		$original->method('getMetaData')->willReturn([Message::METADATA_LAST_EDITED_TIME => 1791460801]);
+		$this->mapped('$original', 11);
+		$this->chatManager->expects(self::never())->method('editMessage');
+
+		self::assertSame(0, $this->apply([self::event('$edit', 'm.room.message', [
+			'msgtype' => 'm.text',
+			'body' => '* Older text',
+			'm.new_content' => ['msgtype' => 'm.text', 'body' => 'Older text'],
+			'm.relates_to' => ['rel_type' => 'm.replace', 'event_id' => '$original'],
+		])]));
+	}
+
+	public function testCaptionEditOfAttachment(): void {
+		$original = $this->comment(11, ChatManager::VERB_OBJECT_SHARED, message: json_encode(['message' => 'file_shared', 'parameters' => ['fileId' => '42']]));
+		$this->mapped('$original', 11);
+		$this->chatManager->expects(self::once())
+			->method('editMessage')
+			->with($this->room, $original, self::anything(), self::anything(), 'A cat')
+			->willReturn($this->comment(12, ChatManager::VERB_SYSTEM));
+
+		$this->apply([self::event('$edit', 'm.room.message', [
+			'msgtype' => 'm.text',
+			'body' => '* A cat',
+			'm.new_content' => ['msgtype' => 'm.image', 'body' => 'A cat', 'filename' => 'cat.jpg', 'url' => 'mxc://example.org/abc'],
+			'm.relates_to' => ['rel_type' => 'm.replace', 'event_id' => '$original'],
+		])]);
+	}
+
+	public function testRemovedCaptionAndEditOfLocationAreIgnored(): void {
+		$this->comment(11, ChatManager::VERB_OBJECT_SHARED, message: json_encode(['message' => 'file_shared', 'parameters' => ['fileId' => '42']]));
+		$this->mapped('$file', 11);
+		$this->comment(12, ChatManager::VERB_OBJECT_SHARED, message: json_encode(['message' => 'object_shared', 'parameters' => ['objectType' => 'geo-location']]));
+		$this->mapped('$location', 12);
+		$this->chatManager->expects(self::never())->method('editMessage');
+
+		$this->apply([
+			self::event('$edit1', 'm.room.message', [
+				'msgtype' => 'm.text',
+				'body' => '* cat.jpg',
+				'm.new_content' => ['msgtype' => 'm.image', 'body' => 'cat.jpg', 'filename' => 'cat.jpg', 'url' => 'mxc://example.org/abc'],
+				'm.relates_to' => ['rel_type' => 'm.replace', 'event_id' => '$file'],
+			]),
+			self::event('$edit2', 'm.room.message', [
+				'msgtype' => 'm.text',
+				'body' => '* Home',
+				'm.new_content' => ['msgtype' => 'm.location', 'body' => 'Home', 'geo_uri' => 'geo:1,2'],
+				'm.relates_to' => ['rel_type' => 'm.replace', 'event_id' => '$location'],
+			]),
+		]);
 	}
 
 	public function testEditOfOtherSenderIsIgnored(): void {
@@ -359,6 +646,38 @@ class MessageSyncServiceTest extends TestCase {
 			->willReturn($this->comment(12, ChatManager::VERB_SYSTEM));
 
 		$this->apply([self::event('$redaction', 'm.room.redaction', [], '@bob:example.org', '$original')]);
+	}
+
+	public function testRedactionOfEncryptedMessageDropsCiphertext(): void {
+		$this->comment(11);
+		$this->mapped('$secret', 11);
+		$eventMap = $this->eventMaps['$secret'];
+		$eventMap->setCiphertext('{}');
+		$updated = [];
+		$this->eventMapMapper->method('update')->willReturnCallback(static function (EventMap $entity) use (&$updated): EventMap {
+			$updated[] = $entity;
+			return $entity;
+		});
+		$this->chatManager->method('deleteMessage')->willReturn($this->comment(12, ChatManager::VERB_SYSTEM));
+
+		$this->apply([self::event('$redaction', 'm.room.redaction', [], '@bob:example.org', '$secret')]);
+
+		self::assertNull($eventMap->getCiphertext());
+		self::assertContains($eventMap, $updated, 'The cleared ciphertext is stored');
+	}
+
+	public function testDeletedPlaceholderIsNotReplacedByDecryptedMessage(): void {
+		$this->comment(11, ChatManager::VERB_MESSAGE_DELETED);
+		$this->mapped('$secret', 11);
+		$eventMap = $this->eventMaps['$secret'];
+		$eventMap->setCiphertext('{}');
+		$this->chatManager->expects(self::never())->method('editMessage');
+		$this->commentsManager->expects(self::never())->method('save');
+		$event = self::event('$secret', 'm.room.encrypted', [])->withDecryptedContent('m.room.message', ['msgtype' => 'm.text', 'body' => 'Secret'], 'session', 7, 'senderkey', true);
+
+		$this->service->applyDecrypted($this->room, $this->matrixRoom, $eventMap, $event, [], []);
+
+		self::assertNull($eventMap->getCiphertext());
 	}
 
 	public function testRedactionOfReaction(): void {
@@ -417,21 +736,17 @@ class MessageSyncServiceTest extends TestCase {
 	}
 
 	public function testAttachment(): void {
+		$this->mediaService->expects(self::once())
+			->method('store')
+			->with($this->room, $this->matrixRoom, 'mxc://example.org/abc', null, 'cat.jpg')
+			->willReturn($this->storedFile(42, 'image/jpeg'));
 		$this->chatManager->expects(self::never())->method('sendMessage');
 		$this->chatManager->expects(self::once())
 			->method('addSystemMessage')
 			->willReturnCallback(function (Room $room, ?Participant $participant, string $actorType, string $actorId, string $message, \DateTime $creationDateTime, bool $sendNotifications): IComment {
 				self::assertSame(Attendee::ACTOR_MATRIX, $actorType);
 				self::assertFalse($sendNotifications);
-				$object = [
-					'type' => 'highlight',
-					'id' => 'matrix-media/55',
-					'name' => 'cat.jpg',
-					'link' => 'https://cloud.example/spreed.MatrixMedia.download/55',
-					'mxc' => 'mxc://example.org/abc',
-					'thumb' => 'https://cloud.example/spreed.MatrixMedia.preview/55',
-				];
-				self::assertSame(['message' => 'object_shared', 'parameters' => ['objectType' => 'highlight', 'objectId' => 'matrix-media/55', 'metaData' => $object]], json_decode($message, true));
+				self::assertSame(['message' => 'file_shared', 'parameters' => ['fileId' => '42', 'metaData' => ['mimeType' => 'image/jpeg']]], json_decode($message, true));
 				return $this->comment(11, ChatManager::VERB_OBJECT_SHARED);
 			});
 
@@ -446,40 +761,50 @@ class MessageSyncServiceTest extends TestCase {
 			'iv' => rtrim(base64_encode(str_repeat('i', 16)), '='),
 			'hashes' => ['sha256' => rtrim(base64_encode(str_repeat('h', 32)), '=')],
 		];
+		$this->mediaService->expects(self::once())
+			->method('store')
+			->with($this->room, $this->matrixRoom, 'mxc://example.org/encrypted', ['key' => str_repeat('k', 32), 'iv' => str_repeat('i', 16), 'sha256' => str_repeat('h', 32)], 'cat.jpg')
+			->willReturn($this->storedFile(42, 'image/jpeg'));
 		$this->chatManager->expects(self::once())
 			->method('addSystemMessage')
 			->willReturnCallback(function (Room $room, ?Participant $participant, string $actorType, string $actorId, string $message): IComment {
-				self::assertSame([
-					'type' => 'highlight',
-					'id' => 'matrix-media/55',
-					'name' => 'cat.jpg',
-					'link' => 'https://cloud.example/spreed.MatrixMedia.download/55',
-					'mxc' => 'mxc://example.org/encrypted',
-					'mimetype' => 'image/jpeg',
-					'thumb' => 'https://cloud.example/spreed.MatrixMedia.preview/55',
-				], json_decode($message, true)['parameters']['metaData'], 'The keys are not part of the message');
+				self::assertSame(['fileId' => '42', 'metaData' => ['mimeType' => 'image/jpeg']], json_decode($message, true)['parameters'], 'The keys are not part of the message');
 				return $this->comment(11, ChatManager::VERB_OBJECT_SHARED);
 			});
 
 		$this->apply([self::event('$image', 'm.room.message', ['msgtype' => 'm.image', 'body' => 'cat.jpg', 'info' => ['mimetype' => 'image/jpeg'], 'file' => $file])]);
-
-		self::assertSame('encrypted:' . json_encode(['key' => base64_encode(str_repeat('k', 32)), 'iv' => base64_encode(str_repeat('i', 16)), 'sha256' => base64_encode(str_repeat('h', 32))]), $this->eventMaps['$image']->getMediaKeys());
 	}
 
 	public function testUnsupportedEncryptedAttachmentIsText(): void {
+		$this->mediaService->expects(self::never())->method('store');
 		$this->chatManager->expects(self::never())->method('addSystemMessage');
 		$this->chatManager->expects(self::once())->method('sendMessage')->willReturn($this->comment(11));
 
 		$this->apply([self::event('$image', 'm.room.message', ['msgtype' => 'm.image', 'body' => 'cat.jpg', 'file' => ['url' => 'mxc://example.org/encrypted', 'v' => 'v1']])]);
-
-		self::assertNull($this->eventMaps['$image']->getMediaKeys());
 	}
 
-	public function testFileHasNoPreview(): void {
+	public function testAttachmentWithFileNameHasCaption(): void {
+		$this->mediaService->expects(self::once())
+			->method('store')
+			->with($this->room, $this->matrixRoom, 'mxc://example.org/abc', null, 'report.pdf')
+			->willReturn($this->storedFile(42, 'application/pdf'));
 		$this->chatManager->expects(self::once())
 			->method('addSystemMessage')
 			->willReturnCallback(function (Room $room, ?Participant $participant, string $actorType, string $actorId, string $message): IComment {
-				self::assertArrayNotHasKey('thumb', json_decode($message, true)['parameters']['metaData']);
+				self::assertSame(['mimeType' => 'application/pdf', 'caption' => 'The report'], json_decode($message, true)['parameters']['metaData']);
+				return $this->comment(11, ChatManager::VERB_OBJECT_SHARED);
+			});
+
+		$this->apply([self::event('$file', 'm.room.message', ['msgtype' => 'm.file', 'body' => 'The report', 'filename' => 'report.pdf', 'url' => 'mxc://example.org/abc'])]);
+	}
+
+	public function testAttachmentThatCanNotBeSavedIsUnavailableFile(): void {
+		$this->mediaService->method('store')->willReturn(null);
+		$this->chatManager->expects(self::never())->method('sendMessage');
+		$this->chatManager->expects(self::once())
+			->method('addSystemMessage')
+			->willReturnCallback(function (Room $room, ?Participant $participant, string $actorType, string $actorId, string $message): IComment {
+				self::assertSame(['message' => 'file_shared', 'parameters' => ['metaData' => []]], json_decode($message, true));
 				return $this->comment(11, ChatManager::VERB_OBJECT_SHARED);
 			});
 

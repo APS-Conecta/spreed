@@ -120,7 +120,7 @@ class AvatarService {
 			'image/jpeg',
 			'image/png',
 		];
-		if (!in_array($mimeType, $allowedMimeTypes)) {
+		if (!in_array($mimeType, $allowedMimeTypes, true)) {
 			throw new InvalidArgumentException($this->l->t('Unknown filetype'));
 		}
 
@@ -277,6 +277,9 @@ class AvatarService {
 		if ($room->getObjectType() === Room::OBJECT_TYPE_EVENT) {
 			return __DIR__ . '/../../img/icon-conversation-event-' . $colorTone . '.svg';
 		}
+		if ($room->getObjectType() === Room::OBJECT_TYPE_MATRIX) {
+			return __DIR__ . '/../../img/icon-conversation-matrix-' . $colorTone . '.svg';
+		}
 		if ($room->isFederatedConversation()) {
 			return __DIR__ . '/../../img/icon-conversation-federation-' . $colorTone . '.svg';
 		}
@@ -301,12 +304,24 @@ class AvatarService {
 	}
 
 	public function deleteAvatar(Room $room): void {
+		if ($this->deleteAvatarFolder($room)) {
+			$this->roomService->setAvatar($room, '');
+		}
+	}
+
+	/**
+	 * Delete the stored avatar files without updating the room
+	 *
+	 * @return bool Whether an avatar folder existed
+	 */
+	public function deleteAvatarFolder(Room $room): bool {
 		try {
 			$folder = $this->appData->getFolder('room-avatar');
 			$avatarFolder = $folder->getFolder($room->getToken());
 			$avatarFolder->delete();
-			$this->roomService->setAvatar($room, '');
+			return true;
 		} catch (NotFoundException) {
+			return false;
 		}
 	}
 

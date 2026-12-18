@@ -8,11 +8,11 @@
 		<div v-if="showImageQuality || showSharePermission" class="upload-editor__options">
 			<NcActions
 				v-if="showSharePermission"
-				:variant="uploadStore.allowUpdate ? 'secondary' : 'tertiary'"
+				:variant="uploadStore.allowEdit ? 'secondary' : 'tertiary'"
 				size="small"
 				:menuName="sharePermissionLabel">
 				<template #icon>
-					<IconPencilOutline v-if="uploadStore.allowUpdate" :size="20" />
+					<IconPencilOutline v-if="uploadStore.allowEdit" :size="20" />
 					<IconPencilOffOutline v-else :size="20" />
 				</template>
 				<NcActionButton
@@ -39,11 +39,11 @@
 
 			<NcActions
 				v-if="showImageQuality"
-				:variant="uploadStore.skipCompression ? 'secondary' : 'tertiary'"
+				:variant="uploadStore.originalQuality ? 'secondary' : 'tertiary'"
 				size="small"
 				:menuName="imageQualityLabel">
 				<template #icon>
-					<IconHighDefinition v-if="uploadStore.skipCompression" :size="20" />
+					<IconHighDefinition v-if="uploadStore.originalQuality" :size="20" />
 					<IconStandardDefinition v-else :size="20" />
 				</template>
 				<NcActionButton
@@ -91,7 +91,7 @@
 			<FilePreview
 				v-for="file in files"
 				:key="file[1].temporaryMessage.id"
-				:token="token"
+				:token
 				isUploadEditor
 				:file="file[1].temporaryMessage.messageParameters.file"
 				:referenceId="file[1].temporaryMessage.referenceId"
@@ -130,6 +130,7 @@ import FilePreview from '../MessagesList/MessagesGroup/Message/MessagePart/FileP
 import TransitionWrapper from '../UIShared/TransitionWrapper.vue'
 import { useGetToken } from '../../composables/useGetToken.ts'
 import { useUploadFiles } from '../../composables/useUploadFiles.ts'
+import { useActorStore } from '../../stores/actor.ts'
 import { useUploadStore } from '../../stores/upload.ts'
 
 export default {
@@ -155,6 +156,7 @@ export default {
 	setup() {
 		const token = useGetToken()
 		const uploadStore = useUploadStore()
+		const actorStore = useActorStore()
 
 		const labels = {
 			standardDefinition: t('spreed', 'Standard image quality'),
@@ -183,6 +185,7 @@ export default {
 			removeFile,
 			token,
 			uploadStore,
+			actorStore,
 			labels,
 		}
 	},
@@ -197,37 +200,37 @@ export default {
 		},
 
 		showSharePermission() {
-			return !this.isVoiceMessage && this.supportConversationSubfolders
+			return !this.isVoiceMessage && this.supportConversationSubfolders && this.actorStore.isActorUser
 		},
 
 		imageQuality: {
 			get() {
-				return this.uploadStore.skipCompression ? 'high' : 'standard'
+				return this.uploadStore.originalQuality ? 'high' : 'standard'
 			},
 
 			set(value) {
-				this.uploadStore.skipCompression = value === 'high'
+				this.uploadStore.updateOriginalQuality(value === 'high')
 			},
 		},
 
 		imageQualityLabel() {
-			return this.uploadStore.skipCompression
+			return this.uploadStore.originalQuality
 				? this.labels.highDefinition
 				: this.labels.standardDefinition
 		},
 
 		sharePermission: {
 			get() {
-				return this.uploadStore.allowUpdate ? 'editable' : 'view-only'
+				return this.uploadStore.allowEdit ? 'editable' : 'view-only'
 			},
 
 			set(value) {
-				this.uploadStore.allowUpdate = value === 'editable'
+				this.uploadStore.updateAllowEdit(value === 'editable')
 			},
 		},
 
 		sharePermissionLabel() {
-			return this.uploadStore.allowUpdate
+			return this.uploadStore.allowEdit
 				? this.labels.editable
 				: this.labels.viewOnly
 		},

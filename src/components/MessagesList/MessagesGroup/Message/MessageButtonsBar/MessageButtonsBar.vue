@@ -43,7 +43,7 @@
 				:aria-label="t('spreed', 'More actions')"
 				:title="t('spreed', 'More actions')"
 				placement="bottom-end"
-				:boundariesElement="boundariesElement"
+				:boundariesElement
 				@close="onMenuClose">
 				<template v-if="submenu === null">
 					<!-- Message timestamp -->
@@ -74,6 +74,16 @@
 							<IconClockEditOutline :size="20" />
 						</template>
 						{{ editedDateTime }}
+					</NcActionText>
+					<!-- Expiring message timestamp -->
+					<NcActionText
+						v-if="message.expirationTimestamp"
+						class="label-timestamp"
+						:name="expirationLabel">
+						<template #icon>
+							<IconDeleteClockOutline :size="20" />
+						</template>
+						{{ expirationDateTime }}
 					</NcActionText>
 					<NcActionText
 						v-if="isMessagePinned"
@@ -183,7 +193,7 @@
 							{{ isSharedFolder ? t('spreed', 'Go to folder') : t('spreed', 'Go to file') }}
 						</NcActionLink>
 						<NcActionLink
-							v-if="!hideDownloadOption"
+							v-if="!hideDownloadOption && !isFederatedFile"
 							:href="linkToFileDownload"
 							:download="downloadFileName"
 							closeAfterClick>
@@ -447,6 +457,7 @@ import IconClockEditOutline from 'vue-material-design-icons/ClockEditOutline.vue
 import IconClockOutline from 'vue-material-design-icons/ClockOutline.vue'
 import IconCloseCircleOutline from 'vue-material-design-icons/CloseCircleOutline.vue'
 import IconContentCopy from 'vue-material-design-icons/ContentCopy.vue'
+import IconDeleteClockOutline from 'vue-material-design-icons/DeleteClockOutline.vue'
 import IconDotsHorizontal from 'vue-material-design-icons/DotsHorizontal.vue'
 import IconEmoticonOutline from 'vue-material-design-icons/EmoticonOutline.vue'
 import IconFileOutline from 'vue-material-design-icons/FileOutline.vue'
@@ -473,7 +484,7 @@ import { useIntegrationsStore } from '../../../../../stores/integrations.js'
 import { useReactionsStore } from '../../../../../stores/reactions.js'
 import { useSharedItemsStore } from '../../../../../stores/sharedItems.ts'
 import { isClassifiedConversation } from '../../../../../utils/conversation.ts'
-import { generatePublicShareDownloadUrl, generateUserFileUrl, generateUserFolderUrl } from '../../../../../utils/davUtils.ts'
+import { generatePublicShareDownloadUrl, generateUserFileUrl, generateUserFolderUrl, isFederatedShareLink } from '../../../../../utils/davUtils.ts'
 import { convertToUnix, formatDateTime, ONE_DAY_IN_MS } from '../../../../../utils/formattedTime.ts'
 import { getCustomDateOptions } from '../../../../../utils/getCustomDateOptions.ts'
 import { copyConversationLinkToClipboard } from '../../../../../utils/handleUrl.ts'
@@ -513,6 +524,7 @@ export default {
 		IconClockEditOutline,
 		IconClockOutline,
 		IconContentCopy,
+		IconDeleteClockOutline,
 		IconDotsHorizontal,
 		IconTrashCanOutline,
 		IconEmoticonOutline,
@@ -612,9 +624,14 @@ export default {
 		const supportReminders = hasTalkFeature(message.value.token, 'remind-me-later')
 		const supportPinMessage = hasTalkFeature(message.value.token, 'pinned-messages')
 
-		const isTranslationAvailable = getTalkConfig(message.value.token, 'chat', 'has-translation-providers')
-			// Fallback for the desktop client when connecting to Talk 17
-			?? getTalkConfig(message.value.token, 'chat', 'translations')?.length > 0
+		const hasTranslationTaskProviders = getTalkConfig(message.value.token, 'chat', 'has-translation-task-providers')
+		const isTranslationAvailable = hasTranslationTaskProviders
+			|| (getTalkConfig(message.value.token, 'chat', 'has-translation-providers')
+				// Fallback for the desktop client when connecting to Talk 17
+				?? getTalkConfig(message.value.token, 'chat', 'translations')?.length > 0)
+
+		// TRANSLATORS: Label in the message menu, followed by the date and time when the expiring message is deleted
+		const expirationLabel = t('spreed', 'Expires')
 
 		return {
 			IconFileDownload,
@@ -629,6 +646,7 @@ export default {
 			isDeleteable,
 			isConversationReadOnly,
 			isConversationModifiable,
+			hasTranslationTaskProviders,
 			isTranslationAvailable,
 			actorStore,
 			chatExtrasStore,
@@ -637,6 +655,7 @@ export default {
 			sharedItemsStore,
 			supportPinMessage,
 			PIN_DURATION_OPTIONS,
+			expirationLabel,
 		}
 	},
 
@@ -686,6 +705,11 @@ export default {
 			return this.messageFile.name + (this.isSharedFolder ? '.zip' : '')
 		},
 
+		// TODO: allow download of federated files, they are not served by this server
+		isFederatedFile() {
+			return isFederatedShareLink(this.messageFile?.link)
+		},
+
 		linkToFileDownload() {
 			return getCurrentUser()
 				? (this.isSharedFolder
@@ -725,6 +749,10 @@ export default {
 
 		editedDateTime() {
 			return formatDateTime(this.message.lastEditTimestamp * 1000, 'shortDateWithTime')
+		},
+
+		expirationDateTime() {
+			return formatDateTime(this.message.expirationTimestamp * 1000, 'shortDateWithTime')
 		},
 
 		customReminderDateTime: {
@@ -898,6 +926,7 @@ export default {
 			await spawnDialog(MessageTranslateDialog, {
 				message: this.message.message,
 				richParameters: this.richParameters,
+				useTaskProcessing: !!this.hasTranslationTaskProviders,
 			})
 		},
 

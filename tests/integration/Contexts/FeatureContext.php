@@ -77,6 +77,9 @@ class FeatureContext implements Context {
 	protected static array $botIdToName;
 	/** @var array<string, int> */
 	protected static array $botNameToId;
+	protected array $lastExternalCallServiceRequest = [];
+	/** @var array<string, array{private: string, public: string}> */
+	protected static array $externalCallServiceKeys = [];
 	/** @var array<string, string> */
 	protected static array $botNameToHash;
 	/** @var array<string, string> */
@@ -146,6 +149,7 @@ class FeatureContext implements Context {
 	private array $changedWindowsCompatibleFilenames = ['LOCAL' => false, 'REMOTE' => false];
 
 	private ?SharingContext $sharingContext;
+	private array $lastUploadLink = [];
 
 	private array $guestsAppWasEnabled = [];
 	private array $testingAppWasEnabled = [];
@@ -573,6 +577,12 @@ class FeatureContext implements Context {
 						$data['lobbyTimer'] = 'GREATER_THAN_ZERO';
 					}
 				}
+				if (isset($expectedRoom['muteUntil'])) {
+					$data['muteUntil'] = (int)$room['muteUntil'];
+					if ($expectedRoom['muteUntil'] === 'GREATER_THAN_ZERO' && $room['muteUntil'] > 0) {
+						$data['muteUntil'] = 'GREATER_THAN_ZERO';
+					}
+				}
 				if (isset($expectedRoom['breakoutRoomMode'])) {
 					$data['breakoutRoomMode'] = (int)$room['breakoutRoomMode'];
 				}
@@ -632,6 +642,9 @@ class FeatureContext implements Context {
 				}
 				if (isset($expectedRoom['mentionPermissions'])) {
 					$data['mentionPermissions'] = (int)$room['mentionPermissions'];
+				}
+				if (isset($expectedRoom['guestUploads'])) {
+					$data['guestUploads'] = $room['guestUploads'] ? 'yes' : 'no';
 				}
 				if (isset($expectedRoom['notificationLevel'])) {
 					$data['notificationLevel'] = (int)$room['notificationLevel'];
@@ -1168,6 +1181,11 @@ class FeatureContext implements Context {
 			}
 		}
 
+		if (isset($body['objectType'], $body['objectId']) && $body['objectType'] === 'team'
+			&& preg_match('/^TEAM_ID\(([^)]+)\)$/', $body['objectId'], $matches)) {
+			$body['objectId'] = self::getTeamIdForLabel($this->currentServer, $matches[1]);
+		}
+
 		if (isset($body['objectType']) && $body['objectType'] === 'event') {
 			[$start, $end] = explode('#', $body['objectId']);
 			$body['objectId'] = (time() + (int)$start) . '#' . (time() + (int)$end);
@@ -1202,8 +1220,8 @@ class FeatureContext implements Context {
 		$this->assertStatusCode($this->response, $statusCode);
 	}
 
-	#[Then('/^external call service creates room "([^"]*)" with secret "([^"]*)" with (\d+) \((v4)\)$/')]
-	public function externalCallServiceCreatesRoom(string $identifier, string $secret, int $statusCode, string $apiVersion, ?TableNode $formData = null): void {
+	#[Then('/^external call service creates room "([^"]*)" with key "([^"]*)" with (\d+) \((v4)\)$/')]
+	public function externalCallServiceCreatesRoom(string $identifier, string $key, int $statusCode, string $apiVersion, ?TableNode $formData = null): void {
 		$body = $formData ? $formData->getRowsHash() : [];
 		if (isset($body['roomName']) && $body['roomName'] === 'IDENTIFIER') {
 			$body['roomName'] = $identifier;
@@ -1212,18 +1230,12 @@ class FeatureContext implements Context {
 			$body['permissions'] = $this->mapPermissionsTestInput($body['permissions']);
 		}
 
-		$headers = [];
-		if ($secret !== '') {
-			$random = bin2hex(random_bytes(32));
-			$checksum = hash_hmac('sha256', $random . ($body['owner'] ?? ''), $secret);
-			$headers = [
-				'x-nextcloud-talk-external-service-random' => $random,
-				'x-nextcloud-talk-external-service-checksum' => $checksum,
-			];
-		}
-
 		$this->setCurrentUser('');
-		$this->sendRequest('POST', '/apps/spreed/api/' . $apiVersion . '/room', $body, $headers);
+		if ($key !== '') {
+			$this->sendExternalCallServiceRequest('POST', '/apps/spreed/api/' . $apiVersion . '/room', $body, $key);
+		} else {
+			$this->sendRequest('POST', '/apps/spreed/api/' . $apiVersion . '/room', $body);
+		}
 		$this->assertStatusCode($this->response, $statusCode);
 
 		if ($statusCode === 201 || $statusCode === 200) {
@@ -1236,6 +1248,82 @@ class FeatureContext implements Context {
 			self::$identifierToId[$identifier] = $response['id'];
 			self::$tokenToIdentifier[$response['token']] = $identifier;
 		}
+	}
+
+	#[Then('/^external call service syncs participants of room "([^"]*)" as "([^"]*)" with key "([^"]*)" with (\d+) \((v4)\)$/')]
+	public function externalCallServiceSyncsParticipants(string $identifier, string $owner, string $key, int $statusCode, string $apiVersion, ?TableNode $formData = null): void {
+		$participants = [];
+		foreach ($formData ? $formData->getRowsHash() : [] as $type => $ids) {
+			$participants[$type] = $ids === '' ? [] : explode(',', $ids);
+		}
+
+		$this->setCurrentUser('');
+		$this->sendExternalCallServiceRequest('PUT', '/apps/spreed/api/' . $apiVersion . '/room/' . self::$identifierToToken[$identifier] . '/participants', [
+			'owner' => $owner,
+			'participants' => $participants,
+		], $key);
+		$this->assertStatusCode($this->response, $statusCode);
+	}
+
+	#[Then('/^external call service renames room "([^"]*)" to "([^"]*)" as "([^"]*)" with key "([^"]*)" with (\d+) \((v4)\)$/')]
+	public function externalCallServiceRenamesRoom(string $identifier, string $roomName, string $owner, string $key, int $statusCode, string $apiVersion): void {
+		$this->setCurrentUser('');
+		$this->sendExternalCallServiceRequest('PUT', '/apps/spreed/api/' . $apiVersion . '/room/' . self::$identifierToToken[$identifier], [
+			'owner' => $owner,
+			'roomName' => $roomName,
+		], $key);
+		$this->assertStatusCode($this->response, $statusCode);
+	}
+
+	#[Then('/^external call service replays the last request with (\d+)$/')]
+	public function externalCallServiceReplaysLastRequest(int $statusCode): void {
+		$this->setCurrentUser('');
+		$this->sendRequest(...$this->lastExternalCallServiceRequest);
+		$this->assertStatusCode($this->response, $statusCode);
+	}
+
+	/**
+	 * Key pairs of the external call service: "valid" matches the configured
+	 * public key (config value PUBLIC_KEY), "invalid" does not.
+	 *
+	 * @return array{private: string, public: string}
+	 */
+	private static function externalCallServiceKeyPair(string $name): array {
+		if (!isset(self::$externalCallServiceKeys[$name])) {
+			$key = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'secp384r1']);
+			openssl_pkey_export($key, $private);
+			self::$externalCallServiceKeys[$name] = ['private' => $private, 'public' => openssl_pkey_get_details($key)['key']];
+		}
+		return self::$externalCallServiceKeys[$name];
+	}
+
+	private function sendExternalCallServiceRequest(string $verb, string $url, array $body, string $key): void {
+		$json = json_encode($body, JSON_THROW_ON_ERROR);
+		$now = time();
+		$base64Url = static fn (string $data): string => rtrim(strtr(base64_encode($data), '+/', '-_'), '=');
+		$unsigned = $base64Url('{"typ":"JWT","alg":"ES384"}') . '.' . $base64Url(json_encode([
+			'iat' => $now,
+			'exp' => $now + 60,
+			'jti' => bin2hex(random_bytes(32)),
+			'method' => $verb,
+			'uri' => '/ocs/v2.php' . $url,
+			'body' => hash('sha256', $json),
+		], JSON_THROW_ON_ERROR));
+
+		openssl_sign($unsigned, $der, self::externalCallServiceKeyPair($key)['private'], OPENSSL_ALGO_SHA384);
+		// Convert the DER signature SEQUENCE { INTEGER r, INTEGER s } to the 96 byte r || s JWS format
+		$rLength = ord($der[3]);
+		$r = substr($der, 4, $rLength);
+		$s = substr($der, 6 + $rLength, ord($der[5 + $rLength]));
+		$signature = str_pad(ltrim($r, "\0"), 48, "\0", STR_PAD_LEFT) . str_pad(ltrim($s, "\0"), 48, "\0", STR_PAD_LEFT);
+
+		$headers = [
+			'Content-Type' => 'application/json',
+			'x-nextcloud-talk-external-service-jwt' => $unsigned . '.' . $base64Url($signature),
+		];
+
+		$this->lastExternalCallServiceRequest = [$verb, $url, $json, $headers];
+		$this->sendRequest($verb, $url, $json, $headers);
 	}
 
 	#[Then('/^user "([^"]*)" gets the room for path "([^"]*)" with (\d+) \((v1)\)$/')]
@@ -1337,6 +1425,27 @@ class FeatureContext implements Context {
 
 		$this->setCurrentUser($user);
 		$this->sendRequestFullUrl('GET', $this->baseUrl . 'index.php/s/' . $shareToken, options: ['allow_redirects' => false]);
+		$this->assertStatusCode($this->response, $statusCode);
+	}
+
+	/**
+	 * Only works for guests, as for users the basic auth credentials would be
+	 * sent along and the password form is not shown.
+	 */
+	#[When('/^user "([^"]*)" authenticates last share with password "([^"]*)" with (\d+)$/')]
+	public function userAuthenticatesLastShareWithPassword(string $user, string $password, int $statusCode): void {
+		$shareToken = $this->sharingContext->getLastShareToken();
+		$url = $this->baseUrl . 'index.php/s/' . $shareToken . '/authenticate/showShare';
+
+		$this->setCurrentUser($user);
+		$this->sendRequestFullUrl('GET', $url, headers: ['Accept' => 'text/html']);
+		$this->assertStatusCode($this->response, 200);
+		$requestToken = $this->extractRequestTokenFromResponse($this->response);
+
+		$this->sendRequestFullUrl('POST', $url, [
+			'password' => $password,
+			'requesttoken' => $requestToken,
+		], ['Accept' => 'text/html'], ['allow_redirects' => false]);
 		$this->assertStatusCode($this->response, $statusCode);
 	}
 
@@ -1601,6 +1710,8 @@ class FeatureContext implements Context {
 	public function userRemovesUserFromRoom(string $user, string $toRemove, string $identifier, int $statusCode, string $apiVersion): void {
 		if ($toRemove === 'stranger') {
 			$attendeeId = 123456789;
+		} elseif (str_starts_with($toRemove, 'guest')) {
+			$attendeeId = $this->getAttendeeId('guests', sha1(self::$userToSessionId[$toRemove]), $identifier, $statusCode === 200 ? $user : null);
 		} else {
 			$attendeeId = $this->getAttendeeId('users', $toRemove, $identifier, $statusCode === 200 ? $user : null);
 		}
@@ -3141,7 +3252,17 @@ class FeatureContext implements Context {
 		Assert::assertMatchesRegularExpression($pattern, $fileLink, 'File link does not match expected pattern');
 	}
 
-	#[Then('/^user "([^"]*)" sees the following shared (media|audio|voice|file|deckcard|location|pinned|other) in room "([^"]*)" with (\d+)(?: \((v1)\))?$/')]
+	#[When('/^user "([^"]*)" gets the file (preview|content) of message "([^"]*)" in room "([^"]*)" with (\d+)(?: as "([^"]*)")?$/')]
+	public function userGetsTheFileOfMessage(string $user, string $type, string $message, string $identifier, int $statusCode, string $mimeType = ''): void {
+		$this->setCurrentUser($user);
+		$this->sendRequest('GET', '/apps/spreed/api/v1/chat/' . self::$identifierToToken[$identifier] . '/' . self::$textToMessageId[$message] . '/file/' . $type . ($type === 'preview' ? '?x=32&y=32' : ''));
+		$this->assertStatusCode($this->response, $statusCode);
+		if ($mimeType !== '') {
+			Assert::assertSame($mimeType, $this->response->getHeaderLine('Content-Type'));
+		}
+	}
+
+	#[Then('/^user "([^"]*)" sees the following shared (media|audio|voice|file|deckcard|link|location|pinned|other) in room "([^"]*)" with (\d+)(?: \((v1)\))?$/')]
 	public function userSeesTheFollowingSharedMediaInRoom(string $user, string $objectType, string $identifier, int $statusCode, string $apiVersion = 'v1', ?TableNode $formData = null): void {
 		$this->setCurrentUser($user);
 		$this->sendRequest('GET', '/apps/spreed/api/' . $apiVersion . '/chat/' . self::$identifierToToken[$identifier] . '/share?objectType=' . $objectType);
@@ -4024,6 +4145,9 @@ class FeatureContext implements Context {
 			if ($row[0] === 'force_permissions') {
 				$row[1] = $this->mapPermissionsTestInput($row[1]);
 			}
+			if ($row[0] === 'external_call_service_public_key' && $row[1] === 'PUBLIC_KEY') {
+				$row[1] = self::externalCallServiceKeyPair('valid')['public'];
+			}
 
 			$this->sendRequest('POST', '/apps/provisioning_api/api/v1/config/apps/' . $appId . '/' . $row[0], [
 				'value' => $row[1],
@@ -4494,6 +4618,24 @@ class FeatureContext implements Context {
 	#[Given('/^add user "([^"]*)" to team "([^"]*)"$/')]
 	public function addTeamMember(string $user, string $team): void {
 		$this->runOcc(['circles:members:add', '--type', '1', self::$createdTeams[$this->currentServer][$team], $user]);
+		$this->theCommandWasSuccessful();
+	}
+
+	#[Given('/^user "([^"]*)" is (?:promoted|demoted) to (member|moderator|admin|owner) in team "([^"]*)"$/')]
+	public function setTeamMemberLevel(string $user, string $level, string $team): void {
+		$teamId = self::$createdTeams[$this->currentServer][$team];
+		$this->runOcc(['circles:members:list', '--output', 'json', $teamId]);
+		$this->theCommandWasSuccessful();
+		$members = json_decode($this->getLastStdOut(), true, flags: JSON_THROW_ON_ERROR);
+		$memberId = array_column($members, 'id', 'userId')[$user];
+
+		$this->runOcc(['circles:members:level', $memberId, $level]);
+		$this->theCommandWasSuccessful();
+	}
+
+	#[Given('/^user "([^"]*)" leaves team "([^"]*)"$/')]
+	public function leaveTeam(string $user, string $team): void {
+		$this->runOcc(['circles:manage:leave', '--type', '1', self::$createdTeams[$this->currentServer][$team], $user]);
 		$this->theCommandWasSuccessful();
 	}
 
@@ -5361,7 +5503,7 @@ class FeatureContext implements Context {
 	}
 
 	#[When('/^sending "([^"]*)" to "([^"]*)" with$/')]
-	public function sendRequest(string $verb, string $url, TableNode|array|null $body = null, array $headers = [], array $options = []): void {
+	public function sendRequest(string $verb, string $url, TableNode|array|string|null $body = null, array $headers = [], array $options = []): void {
 		$fullUrl = $this->baseUrl . 'ocs/v2.php' . $url;
 		$this->sendRequestFullUrl($verb, $fullUrl, $body, $headers, $options);
 	}
@@ -5375,6 +5517,83 @@ class FeatureContext implements Context {
 		], $headers);
 
 		$this->sendRequestFullUrl($verb, $fullUrl, $body, $headers, $options);
+	}
+
+	#[When('/^user "([^"]*)" (allows|stops) guest uploads in room "([^"]*)" with (\d+) \((v4)\)$/')]
+	public function userSetsGuestUploads(string $user, string $action, string $identifier, int $statusCode, string $apiVersion): void {
+		$this->setCurrentUser($user);
+		$this->sendRequest(
+			'PUT', '/apps/spreed/api/' . $apiVersion . '/room/' . self::$identifierToToken[$identifier] . '/guest-uploads',
+			new TableNode([
+				['allowed', $action === 'allows' ? 1 : 0],
+			])
+		);
+		$this->assertStatusCode($this->response, $statusCode);
+	}
+
+	#[When('/^user "([^"]*)" uploads "([^"]*)" through an upload link to room "([^"]*)" with (\d+) \((v1)\)$/')]
+	public function userUploadsThroughUploadLink(string $user, string $fileName, string $identifier, int $statusCode, string $apiVersion): void {
+		$this->requestUploadLink($user, $identifier, $statusCode, $apiVersion, true);
+		if ($statusCode !== 200) {
+			return;
+		}
+
+		$this->putThroughUploadLink($fileName, 201);
+		$this->postUpload($user, $fileName, $fileName, $identifier, 200, $apiVersion);
+	}
+
+	#[When('/^user "([^"]*)" gets an upload link in room "([^"]*)" with (\d+) \((v1)\)$/')]
+	public function userGetsUploadLink(string $user, string $identifier, int $statusCode, string $apiVersion): void {
+		$this->requestUploadLink($user, $identifier, $statusCode, $apiVersion, true);
+	}
+
+	#[When('/^user "([^"]*)" probes room "([^"]*)" without upload link support with (\d+) \((v1)\)$/')]
+	public function userProbesWithoutUploadLinkSupport(string $user, string $identifier, int $statusCode, string $apiVersion): void {
+		$this->requestUploadLink($user, $identifier, $statusCode, $apiVersion, false);
+	}
+
+	#[When('/^user "([^"]*)" posts "([^"]*)" uploaded by someone else to room "([^"]*)" with (\d+) \((v1)\)$/')]
+	public function userPostsUploadOfSomeoneElse(string $user, string $fileName, string $identifier, int $statusCode, string $apiVersion): void {
+		$this->requestUploadLink($user, $identifier, 200, $apiVersion, true);
+		$this->postUpload($user, $fileName, $fileName, $identifier, $statusCode, $apiVersion);
+	}
+
+	#[Then('/^the last upload link accepts a file with (\d+)$/')]
+	public function theLastUploadLinkAcceptsAFile(int $statusCode): void {
+		$this->putThroughUploadLink('late.txt', $statusCode);
+	}
+
+	private function requestUploadLink(string $user, string $identifier, int $statusCode, string $apiVersion, bool $supportsUploadLink): void {
+		$this->setCurrentUser($user);
+		$this->sendRequest('POST', '/apps/spreed/api/' . $apiVersion . '/chat/' . self::$identifierToToken[$identifier] . '/attachment/folder', [
+			'fileNames' => ['file.txt'],
+			'supportsUploadLink' => $supportsUploadLink,
+		]);
+		$this->assertStatusCode($this->response, $statusCode);
+		if ($statusCode === 200) {
+			$this->lastUploadLink = $this->getDataFromResponse($this->response);
+		}
+	}
+
+	private function putThroughUploadLink(string $fileName, int $statusCode): void {
+		$client = new Client();
+		$response = $client->request('PUT', $this->baseUrl . 'public.php/dav/files/' . $this->lastUploadLink['uploadToken'] . '/' . $fileName, [
+			'auth' => [$this->lastUploadLink['uploadToken'], $this->lastUploadLink['uploadPassword']],
+			'body' => 'Hello!',
+			'http_errors' => false,
+		]);
+		$this->assertStatusCode($response, $statusCode);
+	}
+
+	private function postUpload(string $user, string $uploadedName, string $fileName, string $identifier, int $statusCode, string $apiVersion): void {
+		$this->setCurrentUser($user);
+		$this->sendRequest('POST', '/apps/spreed/api/' . $apiVersion . '/chat/' . self::$identifierToToken[$identifier] . '/attachment', [
+			'filePath' => $uploadedName,
+			'fileName' => $fileName,
+			'referenceId' => '',
+			'uploadToken' => $this->lastUploadLink['uploadToken'],
+		]);
+		$this->assertStatusCode($this->response, $statusCode);
 	}
 
 	#[When('/^user "([^"]*)" sets mention permissions for room "([^"]*)" to (all|moderators) with (\d+) \((v4)\)$/')]
@@ -5634,6 +5853,26 @@ class FeatureContext implements Context {
 		sort($expectedIds);
 		sort($actual);
 		Assert::assertSame($expectedIds, $actual);
+	}
+
+	#[When('/^user "([^"]*)" mutes room "([^"]*)" until OFFSET\((\d+)\) with (\d+) \((v4)\)$/')]
+	public function userMutesConversationUntil(string $user, string $identifier, int $muteUntil, int $statusCode, string $apiVersion): void {
+		$this->setCurrentUser($user);
+		$this->sendRequest(
+			'POST', '/apps/spreed/api/' . $apiVersion . '/room/' . self::$identifierToToken[$identifier] . '/mute', [
+				'muteUntil' => time() + $muteUntil,
+			],
+		);
+		$this->assertStatusCode($this->response, $statusCode);
+	}
+
+	#[When('/^user "([^"]*)" unmutes room "([^"]*)" with (\d+) \((v4)\)$/')]
+	public function userUnmutesConversationUntil(string $user, string $identifier, int $statusCode, string $apiVersion): void {
+		$this->setCurrentUser($user);
+		$this->sendRequest(
+			'DELETE', '/apps/spreed/api/' . $apiVersion . '/room/' . self::$identifierToToken[$identifier] . '/mute',
+		);
+		$this->assertStatusCode($this->response, $statusCode);
 	}
 
 	public function sendRequestFullUrl(string $verb, string $fullUrl, TableNode|array|string|null $body = null, array $headers = [], array $options = []): void {

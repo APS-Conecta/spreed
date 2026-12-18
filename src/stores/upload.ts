@@ -20,6 +20,7 @@ import { reactive, ref } from 'vue'
 import { useStore } from 'vuex'
 import { useTemporaryMessage } from '../composables/useTemporaryMessage.ts'
 import { MESSAGE, SHARED_ITEM } from '../constants.ts'
+import BrowserStorage from '../services/BrowserStorage.js'
 import { getTalkConfig } from '../services/CapabilitiesManager.ts'
 import { getDavClient } from '../services/DavClient.ts'
 import { EventBus } from '../services/EventBus.ts'
@@ -27,6 +28,7 @@ import {
 	postAttachment,
 	probeAttachmentFolder,
 	shareFile as shareFileApi,
+	uploadToLink,
 } from '../services/filesSharingServices.ts'
 import { isAxiosErrorResponse } from '../types/guards.ts'
 import {
@@ -46,6 +48,7 @@ type UploadsState = {
 	[uploadId: string]: {
 		token: string
 		draftFolderPath?: string | null
+		uploadLink?: { uploadToken: string, uploadPassword: string, fileNames: string[] } | null
 		allowUpdate?: boolean
 		files: {
 			[index: string]: UploadFile
@@ -74,6 +77,28 @@ type PerformSharePayload = {
 	allowUpdate?: boolean
 }
 
+/**
+ * Get the share permission choice: browser storage, then admin config, then view-only
+ */
+function getAllowEdit(): boolean {
+	const storedValue = BrowserStorage.getItem('allowEdit')
+	if (storedValue !== null) {
+		return storedValue === 'true'
+	}
+	return getTalkConfig('local', 'attachments', 'default-allow-edit') ?? false
+}
+
+/**
+ * Get the image quality choice: browser storage, then admin config, then standard quality
+ */
+function getOriginalQuality(): boolean {
+	const storedValue = BrowserStorage.getItem('originalQuality')
+	if (storedValue !== null) {
+		return storedValue === 'true'
+	}
+	return getTalkConfig('local', 'attachments', 'default-original-quality') ?? false
+}
+
 export const useUploadStore = defineStore('upload', () => {
 	const actorStore = useActorStore()
 	const chatExtrasStore = useChatExtrasStore()
@@ -89,19 +114,36 @@ export const useUploadStore = defineStore('upload', () => {
 	const compressedFileSizes = reactive<Record<string, number>>({})
 
 	/**
-	 * The user's choices for the current upload. They are only valid until it
-	 * is sent or discarded, see resetCurrentUpload()
+	 * The user's choices for uploads, kept in browser storage across uploads
 	 */
-	const allowUpdate = ref(false)
-	const skipCompression = ref(false)
+	const allowEdit = ref(getAllowEdit())
+	const originalQuality = ref(getOriginalQuality())
 
 	/**
-	 * Closes the current upload, clearing the user's choices made for it
+	 * Update the share permission choice and keep it in storage
+	 *
+	 * @param value new 'allowEdit' value
+	 */
+	function updateAllowEdit(value: boolean) {
+		allowEdit.value = value
+		BrowserStorage.setItem('allowEdit', value.toString())
+	}
+
+	/**
+	 * Update the image quality choice and keep it in storage
+	 *
+	 * @param value new 'originalQuality' value
+	 */
+	function updateOriginalQuality(value: boolean) {
+		originalQuality.value = value
+		BrowserStorage.setItem('originalQuality', value.toString())
+	}
+
+	/**
+	 * Closes the current upload
 	 */
 	function resetCurrentUpload() {
 		currentUploadId.value = undefined
-		allowUpdate.value = false
-		skipCompression.value = false
 	}
 
 	/**
@@ -206,7 +248,6 @@ export const useUploadStore = defineStore('upload', () => {
 			}
 		}
 		uploads[uploadId].files[index] = {
-			// @ts-expect-error: Type File is not assignable to type
 			file,
 			status: 'initialised',
 			totalSize: file.size,
@@ -448,14 +489,12 @@ export const useUploadStore = defineStore('upload', () => {
 
 		const referenceId = uploadedFile.temporaryMessage.referenceId
 		try {
-			// @ts-expect-error: UploadFile.file is a custom type, not a File
 			const compressed = await initCompressImage(referenceId, currentFile)
 			if (!compressed) {
 				// Compression was not beneficial, the original file is kept
 				return null
 			}
 
-			// @ts-expect-error: UploadFile.file is a custom type, not a File
 			uploads[uploadId].files[index].file = compressed
 			uploads[uploadId].files[index].totalSize = compressed.size
 
@@ -543,9 +582,15 @@ export const useUploadStore = defineStore('upload', () => {
 			const initialisedUploads = getInitialisedUploads(uploadId)
 			const fileNames = initialisedUploads
 				.map(([, uploadedFile]) => uploadedFile.file.name)
+			uploads[uploadId].draftFolderPath = null
+			uploads[uploadId].uploadLink = null
 			try {
 				const response = await probeAttachmentFolder({ token, fileNames, allowUpdate })
-				uploads[uploadId].draftFolderPath = response.data.ocs.data.folder
+				const { folder, renames, uploadToken, uploadPassword } = response.data.ocs.data
+				uploads[uploadId].draftFolderPath = folder
+				uploads[uploadId].uploadLink = uploadToken && uploadPassword
+					? { uploadToken, uploadPassword, fileNames: fileNames.map((fileName, index) => renames[index]?.[fileName] ?? fileName) }
+					: null
 				uploads[uploadId].allowUpdate = allowUpdate
 
 				// Update temporary messages with predicted rename-on-conflict
@@ -574,6 +619,22 @@ export const useUploadStore = defineStore('upload', () => {
 					}
 				}
 			} catch (error) {
+				const message = isAxiosErrorResponse(error) && error.response
+					? {
+							403: t('spreed', 'You are not allowed to upload files in this conversation'),
+							429: t('spreed', 'Too many uploads, please try again later'),
+							507: t('spreed', 'Storage quota exceeded'),
+						}[error.response.status]
+					: undefined
+				if (message) {
+					showError(message)
+					for (const [index, uploadedFile] of getInitialisedUploads(uploadId)) {
+						markFileAsFailedUpload({ uploadId, index })
+						vuexStore.dispatch('markTemporaryMessageAsFailed', { token, id: uploadedFile.temporaryMessage.id, uploadId, reason: 'failed-upload' })
+					}
+					EventBus.emit('upload-finished')
+					return
+				}
 				console.error('Error while creating conversation attachment folder, falling back to flat upload: ', error)
 			}
 		}
@@ -593,7 +654,8 @@ export const useUploadStore = defineStore('upload', () => {
 	 * For Draft-folder uploads the backend handles rename-on-conflict when
 	 * {@link postAttachment} moves the file out of Draft, so we skip the
 	 * PROPFIND round-trip and assign a guaranteed-unique temp name
-	 * (`uploadId-index-originalName`) inside the Draft folder instead.  The
+	 * (random UUID plus the original extension, so the server detects the
+	 * correct mimetype) inside the Draft folder instead.  The
 	 * original file name is passed separately to `postAttachment` so the
 	 * backend can name the final file correctly (with ` (1)` / ` (2)`
 	 * suffixes if needed).
@@ -607,14 +669,17 @@ export const useUploadStore = defineStore('upload', () => {
 	 */
 	async function prepareUploadPaths({ token, uploadId }: { token: string, uploadId: string }) {
 		const draftFolderPath = uploads[uploadId]?.draftFolderPath
-		if (draftFolderPath) {
-			// Upload to a random temp name inside the Draft folder; the backend
+		const uploadLink = uploads[uploadId]?.uploadLink
+		if (draftFolderPath || uploadLink) {
+			// Upload to a random temp name inside the Draft folder, or with the
+			// predicted name into the folder of the upload link; the backend
 			// resolves the final name (and any conflicts) when postAttachment
 			// moves the file out of Draft.
-			for (const [index] of getInitialisedUploads(uploadId)) {
+			for (const [position, [index, uploadedFile]] of getInitialisedUploads(uploadId).entries()) {
 				// crypto.randomUUID() is not available in insecure context
-				const tempName = crypto.randomUUID ? crypto.randomUUID() : uuidv4()
-				markFileAsPendingUpload({ uploadId, index, sharePath: '/' + draftFolderPath + '/' + tempName })
+				const tempName = (crypto.randomUUID ? crypto.randomUUID() : uuidv4()) + getFileExtension(uploadedFile.file.name)
+				const sharePath = uploadLink ? uploadLink.fileNames[position]! : '/' + draftFolderPath + '/' + tempName
+				markFileAsPendingUpload({ uploadId, index, sharePath })
 			}
 			return
 		}
@@ -688,9 +753,26 @@ export const useUploadStore = defineStore('upload', () => {
 
 			try {
 				markFileAsUploading({ uploadId, index })
-				const uploader = getUploader()
-				// @ts-expect-error: UploadFile.file is a custom type, not a File
-				await uploader.upload(uploadedFile.sharePath!, currentFile)
+				const uploadLink = uploads[uploadId]?.uploadLink
+				if (uploadLink) {
+					await uploadToLink({
+						uploadToken: uploadLink.uploadToken,
+						uploadPassword: uploadLink.uploadPassword,
+						fileName: uploadedFile.sharePath!,
+						file: currentFile,
+						onProgress: (percent) => {
+							uploads[uploadId].files[index].uploadProgress = percent
+						},
+					})
+				} else {
+					const uploader = getUploader()
+					const promise = uploader.upload(uploadedFile.sharePath!, currentFile)
+					// The uploader rejects with a plain string, the failed response is only kept on its queue entry
+					const upload = uploader.queue.at(-1)
+					await promise.catch((error) => {
+						throw upload?.response ? { response: upload.response } : error
+					})
+				}
 				markFileAsSuccessUpload({ uploadId, index })
 			} catch (exception) {
 				let reason = 'failed-upload'
@@ -699,6 +781,8 @@ export const useUploadStore = defineStore('upload', () => {
 					if (exception.response.status === 507) {
 						reason = 'quota'
 						showError(t('spreed', 'Not enough free space to upload file "{fileName}"', { fileName }))
+					} else if (exception.response.status === 403) {
+						showError(t('spreed', 'You are not allowed to upload file "{fileName}"', { fileName }))
 					} else {
 						showError(t('spreed', 'Error while uploading file "{fileName}"', { fileName }))
 					}
@@ -714,8 +798,8 @@ export const useUploadStore = defineStore('upload', () => {
 			}
 		}
 
-		const uploads = getPendingUploads(uploadId)
-		await Promise.all(uploads.map(performUpload))
+		const pendingUploads = getPendingUploads(uploadId)
+		await Promise.all(pendingUploads.map(performUpload))
 	}
 
 	/**
@@ -783,10 +867,11 @@ export const useUploadStore = defineStore('upload', () => {
 			markFileAsSharing({ uploadId, index })
 
 			const draftFolderPath = uploads[uploadId]?.draftFolderPath
-			if (draftFolderPath && fileName) {
+			const uploadLink = uploads[uploadId]?.uploadLink
+			if ((draftFolderPath || uploadLink) && fileName) {
 				// Draft-folder flow: post via the Talk attachment endpoint
 				const filePath = path.replace(/^\//, '')
-				await postAttachment({ token, filePath, fileName, referenceId: referenceId!, talkMetaData: talkMetaData!, allowUpdate })
+				await postAttachment({ token, filePath, fileName, referenceId: referenceId!, talkMetaData: talkMetaData!, allowUpdate, uploadToken: uploadLink?.uploadToken })
 			} else {
 				await shareFileApi({ path, shareWith: token, referenceId, talkMetaData })
 			}
@@ -881,8 +966,11 @@ export const useUploadStore = defineStore('upload', () => {
 		currentUploadId,
 		localUrls,
 		compressedFileSizes,
-		allowUpdate,
-		skipCompression,
+		allowEdit,
+		originalQuality,
+
+		updateAllowEdit,
+		updateOriginalQuality,
 
 		getUploadsArray,
 		getInitialisedUploads,

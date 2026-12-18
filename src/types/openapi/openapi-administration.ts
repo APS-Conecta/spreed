@@ -309,6 +309,12 @@ export type components = {
                     folder?: string;
                     /** @description Whether per-conversation subfolders are used for attachments */
                     "conversation-subfolders": boolean;
+                    /** @description Whether shared files are editable by default */
+                    "default-allow-edit": boolean;
+                    /** @description Whether images are uploaded in original quality by default */
+                    "default-original-quality": boolean;
+                    /** @description Whether moderators can let participants without storage upload files */
+                    "guest-uploads": boolean;
                 };
                 call: {
                     /** @description Whether calls are enabled */
@@ -399,6 +405,10 @@ export type components = {
                     style: "split" | "unified";
                     /** @description Whether Matterbridge is enabled */
                     "matterbridge-enabled": boolean;
+                    /** @description Whether mobile clients should preload the chat messages of conversations */
+                    "mobile-preload-chat": boolean;
+                    /** @description Whether moderators can edit chat messages of other participants */
+                    "moderators-edit-messages": boolean;
                 };
                 conversations: {
                     /** @description Whether the user can create conversations */

@@ -6,10 +6,15 @@
 import type { ChatMessage, Mention } from '../types/index.ts'
 
 import { getBaseUrl } from '@nextcloud/router'
-import { decodeHTML } from 'entities'
+import { decodeHTMLStrict } from 'entities'
 import { MENTION } from '../constants.ts'
 import { sanitizeFileName } from './fileUpload.ts'
 import { getFileKeys } from './message.ts'
+
+// Mirrors the code stripping in \OC\Comments\Comment::getMentions(); `$(?![\s\S])` simulates \z
+const MARKDOWN_CODE_REGEX = /^```.*?(^```|$(?![\s\S]))|^~~~.*?(^~~~|$(?![\s\S]))|`[^`\n]*`/gms
+// Mirrors the mention ids matched by \OC\Comments\Comment::getMentions()
+const AT_ALL_MENTION_REGEX = /(^|[\s@.'-])@(?:"all"|all(?![\w@.'-]))/
 
 /**
  * Parse message text to return proper formatting for mentions
@@ -78,12 +83,22 @@ function parseToSimpleMessage(text: string, parameters: ChatMessage['messagePara
  * @param text The string to parse
  */
 function parseSpecialSymbols(text: string): string {
-	return decodeHTML(text) // decode HTML entities
+	return decodeHTMLStrict(text) // decode HTML entities, strict to keep '&param' in URLs
 		.replace(/^\s+|\s+$/g, '') // remove trailing and leading whitespaces
 		.replace(/\r\n|\n|\r/gm, '\n') // remove line breaks
 }
 
+/**
+ * Whether the text contains an `@all` mention outside of markdown code
+ *
+ * @param text The string to check
+ */
+function hasAtAllMention(text: string): boolean {
+	return AT_ALL_MENTION_REGEX.test(text.replace(MARKDOWN_CODE_REGEX, ''))
+}
+
 export {
+	hasAtAllMention,
 	parseMentions,
 	parseSpecialSymbols,
 	parseToSimpleMessage,

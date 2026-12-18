@@ -12,7 +12,7 @@
 		:class="containerClass"
 		@mouseover="mouseover = true"
 		@mouseleave="mouseover = false"
-		@click="$emit('clickVideo')">
+		@click="handleClick">
 		<div
 			v-show="showVideo"
 			:class="videoWrapperClass"
@@ -44,17 +44,17 @@
 		</div>
 		<ScreenShare
 			v-if="showSharedScreen"
-			:isBig="isBig"
-			:token="token"
+			:isBig
+			:token
 			:callParticipantModel="model"
-			:sharedData="sharedData" />
+			:sharedData />
 		<div
 			v-if="showBackgroundAndAvatar"
 			class="avatar-container">
 			<VideoBackground />
 			<AvatarWrapper
 				:id="participantUserId"
-				:token="token"
+				:token
 				:name="displayName"
 				:source="participantActorType"
 				:size="avatarSize"
@@ -76,7 +76,7 @@
 		<slot v-if="!hideBottomBar" name="bottomBar">
 			<VideoBottomBar
 				:hasShadow="hasVideo"
-				:participantName="participantName"
+				:participantName
 				v-bind="$props"
 				@bottomBarHover="handleHoverEvent" />
 		</slot>
@@ -84,6 +84,7 @@
 </template>
 
 <script>
+import { emit } from '@nextcloud/event-bus'
 import { t } from '@nextcloud/l10n'
 import Hex from 'crypto-js/enc-hex.js'
 import SHA1 from 'crypto-js/sha1.js'
@@ -326,6 +327,7 @@ export default {
 				'video-container-big': this.isBig,
 				'full-page': this.isFullPage,
 				'presenter-overlay': this.isPresenterOverlay,
+				'raised-hand': !this.placeholderForPromoted && this.isHandRaised,
 			}
 		},
 
@@ -456,6 +458,10 @@ export default {
 			return this.model.attributes.speaking
 		},
 
+		isHandRaised() {
+			return this.model.attributes.raisedHand.state
+		},
+
 		hasVideo() {
 			return !this.model.attributes.videoBlocked
 				&& this.model.attributes.videoAvailable
@@ -471,22 +477,17 @@ export default {
 		},
 
 		isSharedScreenPromoted() {
-			return this.sharedData.screenVisible && (!this.hasSelectedVideo || this.isSelected)
+			return this.sharedData.screenVisible && !this.hasSelectedVideo
 		},
 
 		showSharedScreen() {
-			// Big screen
+			// Big tile is a selected camera, the screen is shown in the stripe
 			if (this.isBig) {
-				// Always show shared screen if there's one
-				return this.hasSharedScreen
+				return false
 				// Stripe
 			} else if (this.isStripe) {
-				if (this.isSharedScreenPromoted) {
-					return false
-				} else {
-					// Show the shared screen if not selected or promoted
-					return !((this.isSelected) ? this.isSelected : this.isPromoted) && this.hasSharedScreen
-				}
+				// Show the shared screen if it is not in the main area
+				return !this.isSharedScreenPromoted && this.hasSharedScreen
 
 				// Grid
 			} else {
@@ -585,6 +586,16 @@ export default {
 
 	methods: {
 		t,
+
+		handleClick() {
+			// A tile showing a screen brings that screen to the main area
+			if (this.showSharedScreen) {
+				emit('switch-screen-to-id', this.peerId)
+			} else {
+				this.$emit('clickVideo')
+			}
+		},
+
 		_setStream(stream) {
 			if (!stream) {
 				// Do not clear the srcObject of the video element, just leave
@@ -765,6 +776,11 @@ export default {
 	content: '';
 	box-shadow: inset 0 0 0 3px white;
 	cursor: pointer;
+}
+
+.video-container.raised-hand::after {
+	content: '';
+	box-shadow: inset 0 0 0 3px var(--color-element-warning);
 }
 
 .presenter-icon__hide {

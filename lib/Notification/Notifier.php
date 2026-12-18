@@ -408,6 +408,28 @@ class Notifier implements INotifier {
 		if ($notification->getSubject() !== 'transcript_failed' && $notification->getSubject() !== 'summary_failed') {
 			$notification->addParsedAction($shareAction);
 			$notification->addParsedAction($dismissAction);
+		} elseif (isset($parameters['taskId'])) {
+			if ($notification->getSubject() === 'transcript_failed') {
+				$label = $l->t('Retry transcription');
+			} else {
+				$label = $l->t('Retry summary');
+			}
+			$retryAction = $notification->createAction()
+				->setParsedLabel($label)
+				->setPrimary(true)
+				->setLink(
+					$this->url->linkToOCSRouteAbsolute(
+						'spreed.Recording.retryTask',
+						[
+							'apiVersion' => 'v1',
+							'taskId' => $parameters['taskId'],
+							'timestamp' => $notification->getDateTime()->getTimestamp(),
+							'token' => $room->getToken(),
+						]
+					),
+					IAction::TYPE_POST
+				);
+			$notification->addParsedAction($retryAction);
 		}
 
 		return $notification;
@@ -536,6 +558,7 @@ class Notifier implements INotifier {
 			}
 		}
 
+		/** @var array<string, string> $subjectParameters */
 		$subjectParameters = $notification->getSubjectParameters();
 
 		$richSubjectUser = null;
@@ -559,7 +582,9 @@ class Notifier implements INotifier {
 						$reactionUser = $this->participantService->getParticipantByActor($message->getRoom(), Attendee::ACTOR_FEDERATED_USERS, $subjectParameters['userId']);
 						$displayName = $reactionUser->getAttendee()->getDisplayName();
 					} catch (ParticipantNotFoundException) {
-						$displayName = $cloudId->getDisplayId();
+						$displayName = !empty($subjectParameters['userDisplayName'])
+							? $subjectParameters['userDisplayName']
+							: $cloudId->getDisplayId();
 					}
 				} else {
 					$cloudId = $this->cloudIdManager->resolveCloudId($message->getActorId());
@@ -592,9 +617,26 @@ class Notifier implements INotifier {
 				$richSubjectUser = [
 					'type' => 'highlight',
 					'id' => $botId,
-					'name' => 'Bot',
+					'name' => !empty($subjectParameters['userDisplayName'])
+						? $subjectParameters['userDisplayName'] . ' (Bot)'
+						: 'Bot',
 				];
 			}
+		} elseif ($subjectParameters['userType'] === Attendee::ACTOR_MATRIX && !empty($subjectParameters['userId'])) {
+			$mxid = $subjectParameters['userId'];
+			try {
+				$matrixUser = $this->participantService->getParticipantByActor($room, Attendee::ACTOR_MATRIX, $mxid);
+				$displayName = $matrixUser->getAttendee()->getDisplayName();
+			} catch (ParticipantNotFoundException) {
+				// No longer a member, use the name sent along for attribution
+				$displayName = $subjectParameters['userDisplayName'] ?? '';
+			}
+
+			$richSubjectUser = [
+				'type' => 'matrix',
+				'id' => $mxid,
+				'name' => mb_trim($displayName) !== '' ? $displayName : $mxid,
+			];
 		} else {
 			$isGuest = true;
 		}
@@ -650,9 +692,11 @@ class Notifier implements INotifier {
 		}
 
 		$richSubjectParameters = [
-			'user' => $richSubjectUser,
 			'call' => $richSubjectCall,
 		];
+		if ($richSubjectUser !== null) {
+			$richSubjectParameters['user'] = $richSubjectUser;
+		}
 
 		if ($participant->getAttendee()->isSensitive()) {
 			// Prevent message preview and conversation name in sensitive conversations
@@ -739,10 +783,20 @@ class Notifier implements INotifier {
 					$subject = $l->t('Deleted user reacted with {reaction} in {call}') . "\n{message}";
 				} else {
 					try {
-						$richSubjectParameters['guest'] = $this->getGuestParameter($room, $message->getActorType(), $message->getActorId());
+						$richSubjectParameters['guest'] = $this->getGuestParameter($room, (string)$subjectParameters['userType'], (string)$subjectParameters['userId']);
 						$subject = $l->t('{guest} (guest) reacted with {reaction} in {call}') . "\n{message}";
 					} catch (ParticipantNotFoundException) {
-						$subject = $l->t('Guest reacted with {reaction} in {call}') . "\n{message}";
+						if (!empty($subjectParameters['userDisplayName'])) {
+							// Remote guests have no attendee here, their display name was sent along
+							$richSubjectParameters['guest'] = [
+								'type' => 'guest',
+								'id' => (string)$subjectParameters['userId'],
+								'name' => $subjectParameters['userDisplayName'],
+							];
+							$subject = $l->t('{guest} (guest) reacted with {reaction} in {call}') . "\n{message}";
+						} else {
+							$subject = $l->t('Guest reacted with {reaction} in {call}') . "\n{message}";
+						}
 					}
 				}
 			} else {
@@ -831,10 +885,20 @@ class Notifier implements INotifier {
 				$subject = $l->t('A deleted user reacted with {reaction} to your message in conversation {call}');
 			} else {
 				try {
-					$richSubjectParameters['guest'] = $this->getGuestParameter($room, $message->getActorType(), $message->getActorId());
+					$richSubjectParameters['guest'] = $this->getGuestParameter($room, (string)$subjectParameters['userType'], (string)$subjectParameters['userId']);
 					$subject = $l->t('{guest} (guest) reacted with {reaction} to your message in conversation {call}');
 				} catch (ParticipantNotFoundException) {
-					$subject = $l->t('A guest reacted with {reaction} to your message in conversation {call}');
+					if (!empty($subjectParameters['userDisplayName'])) {
+						// Remote guests have no attendee here, their display name was sent along
+						$richSubjectParameters['guest'] = [
+							'type' => 'guest',
+							'id' => (string)$subjectParameters['userId'],
+							'name' => $subjectParameters['userDisplayName'],
+						];
+						$subject = $l->t('{guest} (guest) reacted with {reaction} to your message in conversation {call}');
+					} else {
+						$subject = $l->t('A guest reacted with {reaction} to your message in conversation {call}');
+					}
 				}
 			}
 		} elseif ($room->getType() === Room::TYPE_ONE_TO_ONE || $room->getType() === Room::TYPE_ONE_TO_ONE_FORMER) {
@@ -939,10 +1003,6 @@ class Notifier implements INotifier {
 			$notification = $this->addActionButton($notification, 'chat_view', $l->t('View chat'), false);
 		}
 
-		if (array_key_exists('user', $richSubjectParameters) && $richSubjectParameters['user'] === null) {
-			unset($richSubjectParameters['user']);
-		}
-
 		$placeholders = $replacements = [];
 		foreach ($richSubjectParameters as $placeholder => $parameter) {
 			$placeholders[] = '{' . $placeholder . '}';
@@ -959,7 +1019,7 @@ class Notifier implements INotifier {
 	 * @param Room $room
 	 * @param Attendee::ACTOR_* $actorType
 	 * @param string $actorId
-	 * @return array
+	 * @return array{type: 'guest', id: string, name: string}
 	 * @throws ParticipantNotFoundException
 	 */
 	protected function getGuestParameter(Room $room, string $actorType, string $actorId): array {
@@ -998,10 +1058,10 @@ class Notifier implements INotifier {
 
 	/**
 	 * Resolves the conversation name for a notification, hiding it when the
-	 * conversation is classified or sensitive for the user
+	 * conversation is classified or sensitive for the user (unless calls)
 	 */
-	protected function getNotificationRoomName(Room $room, ?Participant $participant, INotification $notification, IL10N $l): string {
-		if ($room->isClassified() || $participant?->getAttendee()->isSensitive() === true) {
+	protected function getNotificationRoomName(Room $room, ?Participant $participant, INotification $notification, IL10N $l, bool $filterSensitive = true): string {
+		if ($filterSensitive && ($room->isClassified() || $participant?->getAttendee()->isSensitive())) {
 			return $l->t('Private conversation');
 		}
 
@@ -1078,7 +1138,7 @@ class Notifier implements INotifier {
 			throw new UnknownNotificationException('Unknown object type');
 		}
 
-		$roomName = $this->getNotificationRoomName($room, $participant, $notification, $l);
+		$roomName = $this->getNotificationRoomName($room, $participant, $notification, $l, false);
 		if ($room->getType() === Room::TYPE_ONE_TO_ONE || $room->getType() === Room::TYPE_ONE_TO_ONE_FORMER) {
 			$parameters = $notification->getSubjectParameters();
 			$calleeId = $parameters['callee']; // TODO can be null on federated conversations, so needs to be changed once we have federated 1-1
@@ -1376,11 +1436,16 @@ class Notifier implements INotifier {
 
 		$parameters = $notification->getSubjectParameters();
 		$inviter = (string)($parameters['inviter'] ?? '');
+		$inviterName = (string)($parameters['inviterName'] ?? $inviter);
 		$richParameters = [
-			'user' => [
+			'user' => $inviter !== '' ? [
+				'type' => 'matrix',
+				'id' => $inviter,
+				'name' => mb_trim($inviterName) !== '' ? $inviterName : $inviter,
+			] : [
 				'type' => 'highlight',
-				'id' => 'matrix/' . $inviter,
-				'name' => (string)($parameters['inviterName'] ?? $inviter),
+				'id' => 'matrix/',
+				'name' => $inviterName,
 			],
 			'roomName' => [
 				'type' => 'highlight',
@@ -1412,6 +1477,9 @@ class Notifier implements INotifier {
 		return $notification;
 	}
 
+	/**
+	 * @return array<string, string>
+	 */
 	protected function getCircle(string $circleId): array {
 		if (!$this->appManager->isEnabledForUser('circles')) {
 			return [

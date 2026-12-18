@@ -17,6 +17,7 @@ use OCA\Talk\Service\LiveTranscriptionService;
 use OCP\App\IAppManager;
 use OCP\AppFramework\Services\IAppConfig;
 use OCP\Capabilities\IPublicCapability;
+use OCP\IAppConfig as IServerAppConfig;
 use OCP\ICache;
 use OCP\ICacheFactory;
 use OCP\IConfig;
@@ -36,6 +37,7 @@ class CapabilitiesTest extends TestCase {
 	protected IConfig&MockObject $serverConfig;
 	protected Config&MockObject $talkConfig;
 	protected IAppConfig&MockObject $appConfig;
+	protected IServerAppConfig&MockObject $serverAppConfig;
 	protected CommentsManager&MockObject $commentsManager;
 	protected IUserSession&MockObject $userSession;
 	protected IAppManager&MockObject $appManager;
@@ -51,6 +53,7 @@ class CapabilitiesTest extends TestCase {
 		$this->serverConfig = $this->createMock(IConfig::class);
 		$this->talkConfig = $this->createMock(Config::class);
 		$this->appConfig = $this->createMock(IAppConfig::class);
+		$this->serverAppConfig = $this->createMock(IServerAppConfig::class);
 		$this->commentsManager = $this->createMock(CommentsManager::class);
 		$this->userSession = $this->createMock(IUserSession::class);
 		$this->appManager = $this->createMock(IAppManager::class);
@@ -80,6 +83,7 @@ class CapabilitiesTest extends TestCase {
 			$this->serverConfig,
 			$this->talkConfig,
 			$this->appConfig,
+			$this->serverAppConfig,
 			$this->commentsManager,
 			$this->userSession,
 			$this->appManager,
@@ -142,10 +146,28 @@ class CapabilitiesTest extends TestCase {
 			->with(null)
 			->willReturn('');
 
-		$this->serverConfig->expects($this->any())
-			->method('getAppValue')
+		$this->serverAppConfig->expects($this->any())
+			->method('getValueString')
 			->willReturnMap([
 				['core', 'backgroundjobs_mode', 'ajax', 'cron'],
+			]);
+
+		$this->appConfig->method('getAppValueBool')
+			->willReturnMap([
+				['enable_matterbridge', false],
+				['default_attachments_allow_edit', false],
+				['default_attachments_original_quality', false],
+				['mobile_preload_chat', true],
+				['moderators_edit_messages', true],
+				['sip_bridge_dialout', false],
+				['sip_bridge_dialout_anonymous', false],
+				['federation_enabled', false],
+				['federation_incoming_enabled', true],
+				['federation_outgoing_enabled', true],
+				['federation_only_trusted_servers', false],
+				['backgrounds_branded_for_guests', false],
+				['backgrounds_default_for_users', true],
+				['backgrounds_upload_users', true],
 			]);
 
 		$this->appConfig->method('getAppValueInt')
@@ -155,11 +177,10 @@ class CapabilitiesTest extends TestCase {
 				['retention_phone_rooms', 7],
 				['retention_instant_meetings', 1],
 				['retention_classified_rooms', 3600],
-				['experiments_guests', 0, 0],
+				['experiments_guests', 0],
 				['summary_threshold', 100],
-				['feature_hints_hidden', 0, 999],
 				['feature_hints_hidden', 999],
-				['max_gif_size', 3145728, 200000],
+				['max_gif_size', 200000],
 				['start_calls', Room::START_CALL_EVERYONE],
 				['session_ping_limit', 200],
 			]);
@@ -178,6 +199,9 @@ class CapabilitiesTest extends TestCase {
 					'attachments' => [
 						'allowed' => false,
 						'conversation-subfolders' => false,
+						'default-allow-edit' => false,
+						'default-original-quality' => false,
+						'guest-uploads' => false,
 					],
 					'call' => [
 						'enabled' => true,
@@ -230,6 +254,8 @@ class CapabilitiesTest extends TestCase {
 						'summary-threshold' => 100,
 						'style' => 'split',
 						'matterbridge-enabled' => false,
+						'mobile-preload-chat' => true,
+						'moderators-edit-messages' => true,
 					],
 					'conversations' => [
 						'can-create' => false,
@@ -370,30 +396,42 @@ class CapabilitiesTest extends TestCase {
 		$this->taskProcessingManager->method('getAvailableTaskTypeIds')
 			->willReturn([TextToTextSummary::ID]);
 
-		$this->serverConfig->expects($this->any())
-			->method('getAppValue')
+		$this->serverAppConfig->expects($this->any())
+			->method('getValueString')
 			->willReturnMap([
 				['core', 'backgroundjobs_mode', 'ajax', 'cron'],
 			]);
 
-		$this->appConfig->expects($this->any())
-			->method('getAppValueBool')
+		$this->appConfig->method('getAppValueBool')
 			->willReturnMap([
-				['backgrounds_default_for_users', true, true],
-				['backgrounds_upload_users', true, true],
+				['backgrounds_branded_for_guests', false],
+				['backgrounds_default_for_users', true],
+				['backgrounds_upload_users', true],
+				['default_attachments_allow_edit', true],
+				['default_attachments_original_quality', true],
+				['sip_bridge_dialout', false],
+				['sip_bridge_dialout_anonymous', false],
+				['enable_matterbridge', false],
+				['mobile_preload_chat', true],
+				['moderators_edit_messages', true],
+				['federation_enabled', false],
+				['federation_incoming_enabled', true],
+				['federation_outgoing_enabled', true],
+				['federation_only_trusted_servers', false],
 			]);
 
-		$this->appConfig->expects($this->any())->method('getAppValueInt')
+		$this->appConfig->expects($this->any())
+			->method('getAppValueInt')
 			->willReturnMap([
 				['max_call_duration', 0],
 				['retention_event_rooms', 28],
 				['retention_phone_rooms', 7],
 				['retention_instant_meetings', 1],
 				['retention_classified_rooms', 3600],
-				['experiments_users', 0, 0],
+				['experiments_users', 0],
 				['summary_threshold', 100],
 				['feature_hints_hidden', 1],
-				['max_gif_size', 3145728, 200000],
+				['max_gif_size', 200000],
 				['start_calls', Room::START_CALL_NOONE],
 				['session_ping_limit', 50],
 			]);
@@ -420,6 +458,9 @@ class CapabilitiesTest extends TestCase {
 					'attachments' => [
 						'allowed' => true,
 						'conversation-subfolders' => true,
+						'default-allow-edit' => true,
+						'default-original-quality' => true,
+						'guest-uploads' => false,
 						'folder' => '/Talk',
 					],
 					'call' => [
@@ -473,6 +514,8 @@ class CapabilitiesTest extends TestCase {
 						'summary-threshold' => 100,
 						'style' => 'split',
 						'matterbridge-enabled' => false,
+						'mobile-preload-chat' => true,
+						'moderators-edit-messages' => true,
 					],
 					'conversations' => [
 						'can-create' => $canCreate,
@@ -662,5 +705,26 @@ class CapabilitiesTest extends TestCase {
 
 		$data = json_decode(json_encode($capabilities->getCapabilities(), JSON_THROW_ON_ERROR), true);
 		$this->assertNotContains('chat-summary-api', $data['spreed']['features']);
+	}
+
+	public static function dataGuestsUpload(): array {
+		return [
+			'available' => [true, true, true, true],
+			'subfolders disabled' => [false, true, true, false],
+			'links disabled' => [true, false, true, false],
+			'public upload disabled' => [true, true, false, false],
+		];
+	}
+
+	#[DataProvider('dataGuestsUpload')]
+	public function testGuestsUpload(bool $subfolders, bool $links, bool $publicUpload, bool $expected): void {
+		$capabilities = $this->getCapabilities();
+
+		$this->talkConfig->method('isConversationSubfoldersEnabled')->willReturn($subfolders);
+		$this->shareManager->method('shareApiAllowLinks')->willReturn($links);
+		$this->shareManager->method('shareApiLinkAllowPublicUpload')->willReturn($publicUpload);
+
+		$data = $capabilities->getCapabilities();
+		$this->assertSame($expected, $data['spreed']['config']['attachments']['guest-uploads']);
 	}
 }

@@ -10,7 +10,8 @@
 		@mouseover.stop="mouseover = true"
 		@mouseleave.stop="mouseover = false">
 		<div v-if="showRaiseHandIndicator" class="status-indicator raiseHandIndicator">
-			<IconHandBackLeft :size="18" fillColor="#ffffff" />
+			<IconHandBackLeft :size="18" />
+			<span v-if="raisedHandOrder" class="raiseHandIndicator__order">{{ raisedHandOrder }}</span>
 		</div>
 
 		<div v-if="!isSidebar" class="bottom-bar">
@@ -77,8 +78,7 @@
 
 			<NcButton
 				v-if="showStopFollowingButton"
-				class="following-button"
-				variant="tertiary"
+				variant="secondary"
 				@click="handleStopFollowing">
 				{{ t('spreed', 'Stop following') }}
 			</NcButton>
@@ -101,6 +101,7 @@ import IconMicrophoneOffOutline from '../../../../img/material-icons/microphone-
 import { PARTICIPANT } from '../../../constants.ts'
 import { useActorStore } from '../../../stores/actor.ts'
 import { useCallViewStore } from '../../../stores/callView.ts'
+import { useParticipantActivityStore } from '../../../stores/participantActivity.ts'
 import { ConnectionState } from '../../../utils/webrtc/models/CallParticipantModel.js'
 
 export default {
@@ -186,6 +187,7 @@ export default {
 			IconMicrophoneOffOutline,
 			callViewStore: useCallViewStore(),
 			actorStore: useActorStore(),
+			participantActivityStore: useParticipantActivityStore(),
 		}
 	},
 
@@ -203,6 +205,10 @@ export default {
 		// Common indicators
 		showRaiseHandIndicator() {
 			return !this.connectionStateFailedNoRestart && this.model.attributes.raisedHand.state
+		},
+
+		raisedHandOrder() {
+			return this.participantActivityStore.getParticipantRaisedHandOrder([this.model.attributes.nextcloudSessionId])
 		},
 
 		showStopFollowingButton() {
@@ -300,9 +306,11 @@ export default {
 		},
 
 		switchToScreen() {
-			if (!this.sharedData.screenVisible || !this.isBig) {
-				emit('switch-screen-to-id', this.model.attributes.peerId)
+			// Screen already in the main area
+			if (this.sharedData.screenVisible && !this.callViewStore.isGrid && this.callViewStore.selectedVideoPeerId === null) {
+				return
 			}
+			emit('switch-screen-to-id', this.model.attributes.peerId)
 		},
 
 		handleStopFollowing() {
@@ -353,16 +361,6 @@ export default {
 	& .media-indicators {
 		display: flex;
 	}
-
-	& .following-button {
-		opacity: 0.8;
-		background-color: var(--color-background-dark);
-
-		&:hover,
-		&:focus {
-			opacity: 1;
-		}
-	}
 }
 
 .participant-name {
@@ -390,11 +388,16 @@ export default {
 }
 
 .status-indicator {
-	width: var(--default-clickable-area);
+	min-width: var(--default-clickable-area);
 	height: var(--default-clickable-area);
 	display: flex;
 	align-items: center;
 	justify-content: center;
+}
+
+.raiseHandIndicator__order {
+	font-weight: bold;
+	font-variant-numeric: tabular-nums;
 }
 
 .iceFailedIndicator {
@@ -404,7 +407,8 @@ export default {
 .audioIndicator,
 .videoIndicator,
 .screenSharingIndicator,
-.iceFailedIndicator {
+.iceFailedIndicator,
+.raiseHandIndicator {
 	color: #ffffff !important;
 }
 

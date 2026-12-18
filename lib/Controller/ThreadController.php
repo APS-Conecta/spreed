@@ -21,9 +21,11 @@ use OCA\Talk\Model\Thread;
 use OCA\Talk\Model\ThreadAttendee;
 use OCA\Talk\Participant;
 use OCA\Talk\ResponseDefinitions;
+use OCA\Talk\Room;
 use OCA\Talk\Service\ParticipantService;
 use OCA\Talk\Service\ThreadService;
 use OCA\Talk\Share\Helper\Preloader;
+use OCA\Talk\Webinary;
 use OCP\AppFramework\Db\DoesNotExistException;
 use OCP\AppFramework\Http;
 use OCP\AppFramework\Http\Attribute\ApiRoute;
@@ -114,6 +116,13 @@ class ThreadController extends AEnvironmentAwareOCSController {
 				continue;
 			}
 
+			if ($rooms[$roomId]->getLobbyState() !== Webinary::LOBBY_NONE) {
+				$participant = $this->participantService->getParticipant($rooms[$roomId], $this->userId);
+				if (!($participant->getPermissions() & Attendee::PERMISSIONS_LOBBY_IGNORE)) {
+					continue;
+				}
+			}
+
 			foreach ($data as $threadData) {
 				$threads[] = $threadData['thread'];
 				$threadAttendees[$threadData['thread']->getId()] = $threadData['attendee'];
@@ -178,17 +187,20 @@ class ThreadController extends AEnvironmentAwareOCSController {
 	 * @param int $threadId The thread ID to get the info for
 	 * @psalm-param non-negative-int $threadId
 	 * @param string $threadTitle New thread title, must not be empty
-	 * @return DataResponse<Http::STATUS_OK, TalkThreadInfo, array{}>|DataResponse<Http::STATUS_BAD_REQUEST, array{error: 'title'}, array{}>|DataResponse<Http::STATUS_FORBIDDEN, array{error: 'permission'}, array{}>|DataResponse<Http::STATUS_NOT_FOUND, array{error: 'thread'}, array{}>
+	 * @return DataResponse<Http::STATUS_OK, TalkThreadInfo, array{}>|DataResponse<Http::STATUS_BAD_REQUEST, array{error: 'title'}, array{}>|DataResponse<Http::STATUS_FORBIDDEN, array{error: 'permission'}, array{}>|DataResponse<Http::STATUS_NOT_FOUND, array{error: 'thread'}, array{}>|DataResponse<Http::STATUS_NOT_ACCEPTABLE, array{error: 'matrix'}, array{}>
 	 *
 	 * 200: Thread renamed successfully
 	 * 400: When the provided title is empty
 	 * 403: Not allowed, either not the original author or not a moderator
 	 * 404: Thread not found
+	 * 406: Threads can not be renamed in Matrix conversations
 	 */
 	#[FederationSupported]
 	#[PublicPage]
 	#[RequireModeratorOrNoLobby]
 	#[RequireParticipant]
+	#[RequirePermission(permission: RequirePermission::CHAT)]
+	#[RequireReadWriteConversation]
 	#[RequestHeader(name: 'x-nextcloud-federation', description: 'Set to 1 when the request is performed by another Nextcloud Server to indicate a federation request', indirect: true)]
 	#[ApiRoute(verb: 'PUT', url: '/api/{apiVersion}/chat/{token}/threads/{threadId}', requirements: [
 		'apiVersion' => '(v1)',
@@ -196,6 +208,11 @@ class ThreadController extends AEnvironmentAwareOCSController {
 		'threadId' => '[0-9]+',
 	])]
 	public function renameThread(int $threadId, string $threadTitle): DataResponse {
+		if ($this->room->getObjectType() === Room::OBJECT_TYPE_MATRIX) {
+			// Matrix has no thread titles, the new title would only exist in Talk
+			return new DataResponse(['error' => 'matrix'], Http::STATUS_NOT_ACCEPTABLE);
+		}
+
 		$threadTitle = trim($threadTitle);
 		if ($this->room->isFederatedConversation()) {
 			/** @var \OCA\Talk\Federation\Proxy\TalkV1\Controller\ThreadController $proxy */

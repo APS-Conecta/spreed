@@ -9,10 +9,12 @@ declare(strict_types=1);
 namespace OCA\Talk\Matrix\Client;
 
 use OCA\Talk\Matrix\Client\Exception\MatrixException;
+use OCA\Talk\Matrix\Client\Exception\TransportException;
 use OCA\Talk\Matrix\Client\Model\Event;
 use OCA\Talk\Matrix\Client\Model\LoginResult;
 use OCA\Talk\Matrix\Client\Model\Member;
 use OCA\Talk\Matrix\Client\Model\SyncBatch;
+use OCA\Talk\Matrix\Client\Util\Canonical;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\StreamInterface;
 
@@ -51,6 +53,59 @@ class Client {
 	}
 
 	/**
+	 * m.login.token, with the login token the homeserver handed out after a single sign-on
+	 *
+	 * @param string $deviceId Reuse an existing device instead of creating a new one
+	 * @throws MatrixException
+	 */
+	public function loginWithToken(#[\SensitiveParameter] string $loginToken, string $initialDeviceDisplayName, string $deviceId = ''): LoginResult {
+		$body = [
+			'type' => 'm.login.token',
+			'token' => $loginToken,
+			'initial_device_display_name' => $initialDeviceDisplayName,
+		];
+		if ($deviceId !== '') {
+			$body['device_id'] = $deviceId;
+		}
+		return LoginResult::fromArray($this->transport->withAccessToken(null)->post(self::PREFIX . '/login', $body));
+	}
+
+	/**
+	 * Login types the homeserver offers
+	 *
+	 * @return array{password: bool, sso: bool, identityProviders: list<array{id: string, name: string}>}
+	 * @throws MatrixException
+	 */
+	public function getLoginFlows(): array {
+		$flows = $this->transport->withAccessToken(null)->get(self::PREFIX . '/login')['flows'] ?? [];
+		$result = ['password' => false, 'sso' => false, 'identityProviders' => []];
+		if (!is_array($flows)) {
+			return $result;
+		}
+		foreach ($flows as $flow) {
+			if (!is_array($flow)) {
+				continue;
+			}
+			$type = $flow['type'] ?? null;
+			if ($type === 'm.login.password') {
+				$result['password'] = true;
+			} elseif ($type === 'm.login.sso') {
+				$result['sso'] = true;
+				foreach (is_array($flow['identity_providers'] ?? null) ? $flow['identity_providers'] : [] as $provider) {
+					if (!is_array($provider) || !is_string($provider['id'] ?? null) || $provider['id'] === '') {
+						continue;
+					}
+					$result['identityProviders'][] = [
+						'id' => $provider['id'],
+						'name' => is_string($provider['name'] ?? null) && $provider['name'] !== '' ? $provider['name'] : $provider['id'],
+					];
+				}
+			}
+		}
+		return $result;
+	}
+
+	/**
 	 * Owner of the access token
 	 *
 	 * @return string Matrix user id
@@ -86,12 +141,48 @@ class Client {
 	 * @throws MatrixException
 	 */
 	public function sync(string $since, string $filterId, int $timeoutMs = 0): SyncBatch {
-		return SyncBatch::fromArray($this->transport->get(self::PREFIX . '/sync', [
+		$body = $this->transport->getBody(self::PREFIX . '/sync', [
 			'since' => $since !== '' ? $since : null,
 			'filter' => $filterId !== '' ? $filterId : null,
 			'timeout' => $timeoutMs,
 			'set_presence' => 'offline',
-		]));
+			'use_state_after' => 'true',
+		]);
+		$raw = Transport::decodeBody($body);
+		$raw = is_array($raw) ? $raw : [];
+		return SyncBatch::fromArray($raw, self::canonicalVerificationStarts($raw, $body));
+	}
+
+	/**
+	 * The SAS commitment hashes the content of the verification start as
+	 * sent, so it is decoded again as object, only when there is one
+	 *
+	 * @param array<string, mixed> $raw
+	 * @return array<array-key, string> Canonical JSON of the contents, indexed by the position of the to-device event
+	 * @throws TransportException
+	 */
+	private static function canonicalVerificationStarts(array $raw, string $body): array {
+		$positions = [];
+		$events = is_array($raw['to_device']['events'] ?? null) ? $raw['to_device']['events'] : [];
+		foreach ($events as $position => $event) {
+			if (is_array($event) && ($event['type'] ?? null) === 'm.key.verification.start') {
+				$positions[] = $position;
+			}
+		}
+		if ($positions === []) {
+			return [];
+		}
+		$decoded = Transport::decodeBody($body, false);
+		$toDevice = $decoded instanceof \stdClass && ($decoded->to_device ?? null) instanceof \stdClass ? $decoded->to_device : null;
+		$events = $toDevice !== null && is_array($toDevice->events ?? null) ? $toDevice->events : [];
+		$canonical = [];
+		foreach ($positions as $position) {
+			$content = $events[$position]->content ?? null;
+			if ($content instanceof \stdClass) {
+				$canonical[$position] = Canonical::encode($content);
+			}
+		}
+		return $canonical;
 	}
 
 	/**
@@ -130,17 +221,17 @@ class Client {
 	 * Take one-time keys of devices to start Olm sessions with them
 	 *
 	 * @param array<string, array<string, string>> $devices Key algorithm indexed by user id and device id
-	 * @return array<string, array<string, array<string, mixed>>> Signed keys indexed by user id, device id and key id
+	 * @return array<string, array<string, array<string, \stdClass>>> Signed keys as objects (see {@see Util\Canonical}) indexed by user id, device id and key id
 	 * @throws MatrixException
 	 */
 	public function claimKeys(array $devices): array {
-		$response = $this->transport->post(self::PREFIX . '/keys/claim', ['one_time_keys' => $devices]);
+		$response = $this->transport->postForObject(self::PREFIX . '/keys/claim', ['one_time_keys' => $devices]);
 		$claimed = [];
-		foreach (is_array($response['one_time_keys'] ?? null) ? $response['one_time_keys'] : [] as $userId => $userDevices) {
-			foreach (is_array($userDevices) ? $userDevices : [] as $deviceId => $keys) {
-				if (is_array($keys)) {
-					$claimed[(string)$userId][(string)$deviceId] = $keys;
-				}
+		$oneTimeKeys = Canonical::objects($response->one_time_keys ?? null);
+		foreach ($oneTimeKeys as $userId => $userDevices) {
+			$userDeviceKeys = Canonical::objects($userDevices);
+			foreach ($userDeviceKeys as $deviceId => $keys) {
+				$claimed[$userId][$deviceId] = Canonical::objects($keys);
 			}
 		}
 		return $claimed;
@@ -150,37 +241,32 @@ class Client {
 	 * Device keys of users
 	 *
 	 * @param list<string> $userIds
-	 * @return array<string, array<string, array<string, mixed>>> Raw signed device keys indexed by user id and device id
+	 * @return array<string, array<string, \stdClass>> Signed device keys as objects (see {@see Util\Canonical}) indexed by user id and device id
 	 * @throws MatrixException
 	 */
 	public function queryKeys(array $userIds): array {
-		$response = $this->transport->post(self::PREFIX . '/keys/query', ['device_keys' => array_fill_keys($userIds, [])]);
+		$response = $this->transport->postForObject(self::PREFIX . '/keys/query', ['device_keys' => array_fill_keys($userIds, [])]);
 		$devices = [];
-		foreach (is_array($response['device_keys'] ?? null) ? $response['device_keys'] : [] as $userId => $userDevices) {
+		$deviceKeys = Canonical::objects($response->device_keys ?? null);
+		foreach ($deviceKeys as $userId => $userDevices) {
 			// Users without devices are included, users the homeserver could not query are not
-			$devices[(string)$userId] ??= [];
-			foreach (is_array($userDevices) ? $userDevices : [] as $deviceId => $keys) {
-				if (is_array($keys)) {
-					$devices[(string)$userId][(string)$deviceId] = $keys;
-				}
-			}
+			$devices[$userId] = Canonical::objects($userDevices);
 		}
 		return $devices;
 	}
 
 	/**
-	 * A device and the self-signing key of its user, to check whether the device is cross-signed
+	 * A device and the master and self-signing keys of its user, to check whether the device is cross-signed
 	 *
-	 * @return array{device: ?array<string, mixed>, selfSigningKey: ?array<string, mixed>}
+	 * @return array{device: ?\stdClass, masterKey: ?\stdClass, selfSigningKey: ?\stdClass} Signed keys as objects, see {@see Util\Canonical}
 	 * @throws MatrixException
 	 */
 	public function getVerificationKeys(string $userId, string $deviceId): array {
-		$response = $this->transport->post(self::PREFIX . '/keys/query', ['device_keys' => [$userId => []]]);
-		$device = $response['device_keys'][$userId][$deviceId] ?? null;
-		$selfSigningKey = $response['self_signing_keys'][$userId] ?? null;
+		$response = $this->transport->postForObject(self::PREFIX . '/keys/query', ['device_keys' => [$userId => []]]);
 		return [
-			'device' => is_array($device) ? $device : null,
-			'selfSigningKey' => is_array($selfSigningKey) ? $selfSigningKey : null,
+			'device' => Canonical::objects(Canonical::objects($response->device_keys ?? null)[$userId] ?? null)[$deviceId] ?? null,
+			'masterKey' => Canonical::objects($response->master_keys ?? null)[$userId] ?? null,
+			'selfSigningKey' => Canonical::objects($response->self_signing_keys ?? null)[$userId] ?? null,
 		];
 	}
 
@@ -217,8 +303,10 @@ class Client {
 		}
 		$response = $this->transport->get(self::PREFIX . '/room_keys/keys', ['version' => $version]);
 		$sessions = [];
-		foreach (is_array($response['rooms'] ?? null) ? $response['rooms'] : [] as $room => $data) {
-			foreach (is_array($data['sessions'] ?? null) ? $data['sessions'] : [] as $session => $sessionData) {
+		$rooms = is_array($response['rooms'] ?? null) ? $response['rooms'] : [];
+		foreach ($rooms as $room => $data) {
+			$roomSessions = is_array($data['sessions'] ?? null) ? $data['sessions'] : [];
+			foreach ($roomSessions as $session => $sessionData) {
 				if (is_array($sessionData)) {
 					$sessions[(string)$room][(string)$session] = $sessionData;
 				}
@@ -253,15 +341,38 @@ class Client {
 	 * @throws MatrixException
 	 */
 	public function getRoomMembers(string $roomId): array {
-		$response = $this->transport->get(self::PREFIX . '/rooms/' . rawurlencode($roomId) . '/members', ['not_membership' => Member::LEAVE]);
 		$members = [];
-		foreach (is_array($response['chunk'] ?? null) ? $response['chunk'] : [] as $event) {
-			$membership = $event['content']['membership'] ?? null;
-			if (is_string($event['state_key'] ?? null) && ($membership === Member::JOIN || $membership === Member::INVITE)) {
-				$members[] = $event['state_key'];
+		$events = $this->getMemberEvents($roomId);
+		foreach ($events as $event) {
+			$membership = $event->content['membership'] ?? null;
+			if ($membership === Member::JOIN || $membership === Member::INVITE) {
+				$members[] = (string)$event->stateKey;
 			}
 		}
 		return $members;
+	}
+
+	/**
+	 * Membership events of all members of a room that did not leave
+	 * See: https://spec.matrix.org/v1.17/client-server-api/#get_matrixclientv3roomsroomidmembers
+	 *
+	 * @param ?string $at Sync position the members are returned for, so later changes come with the sync
+	 * @return list<Event>
+	 * @throws MatrixException
+	 */
+	public function getMemberEvents(string $roomId, ?string $at = null): array {
+		$query = ['not_membership' => Member::LEAVE];
+		if ($at !== null) {
+			$query['at'] = $at;
+		}
+		$response = $this->transport->get(self::PREFIX . '/rooms/' . rawurlencode($roomId) . '/members', $query);
+		$events = [];
+		foreach (is_array($response['chunk'] ?? null) ? $response['chunk'] : [] as $event) {
+			if (is_array($event) && ($event['type'] ?? null) === 'm.room.member' && is_string($event['state_key'] ?? null)) {
+				$events[] = Event::fromArray($event);
+			}
+		}
+		return $events;
 	}
 
 	/**
@@ -371,6 +482,84 @@ class Client {
 	 */
 	public function createRoom(array $options): string {
 		return (string)($this->transport->post(self::PREFIX . '/createRoom', $options)['room_id'] ?? '');
+	}
+
+	/**
+	 * Rooms the homeserver lists in its public room directory, without spaces
+	 *
+	 * @param string $searchTerm Matches name, topic and alias, empty for all rooms
+	 * @param string $since Pagination token of the previous page
+	 * @return array{rooms: list<array{roomId: string, alias: string, name: string, topic: string, members: non-negative-int, joinRule: string}>, nextBatch: ?string, total: ?non-negative-int}
+	 * @throws MatrixException
+	 */
+	public function searchPublicRooms(string $searchTerm, int $limit, string $since = ''): array {
+		// Only rooms without a room type: spaces are not mirrored as conversations
+		$filter = ['room_types' => [null]];
+		if ($searchTerm !== '') {
+			$filter['generic_search_term'] = $searchTerm;
+		}
+		$body = ['limit' => $limit, 'filter' => $filter];
+		if ($since !== '') {
+			$body['since'] = $since;
+		}
+		$response = $this->transport->post(self::PREFIX . '/publicRooms', $body);
+
+		$rooms = [];
+		foreach (is_array($response['chunk'] ?? null) ? $response['chunk'] : [] as $room) {
+			if (!is_array($room) || !is_string($room['room_id'] ?? null) || $room['room_id'] === '') {
+				continue;
+			}
+			if (($room['room_type'] ?? null) !== null) {
+				// Homeservers without the room_types filter still list spaces
+				continue;
+			}
+			$members = $room['num_joined_members'] ?? 0;
+			$rooms[] = [
+				'roomId' => $room['room_id'],
+				'alias' => is_string($room['canonical_alias'] ?? null) ? $room['canonical_alias'] : '',
+				'name' => is_string($room['name'] ?? null) ? $room['name'] : '',
+				'topic' => is_string($room['topic'] ?? null) ? $room['topic'] : '',
+				'members' => is_int($members) && $members > 0 ? $members : 0,
+				// The spec defaults to public when the homeserver leaves it out
+				'joinRule' => is_string($room['join_rule'] ?? null) && $room['join_rule'] !== '' ? $room['join_rule'] : 'public',
+			];
+		}
+		$nextBatch = $response['next_batch'] ?? null;
+		// For the whole directory: Synapse does not take the search term into account
+		$total = $response['total_room_count_estimate'] ?? null;
+		return [
+			'rooms' => $rooms,
+			'nextBatch' => is_string($nextBatch) && $nextBatch !== '' ? $nextBatch : null,
+			'total' => is_int($total) && $total >= 0 ? $total : null,
+		];
+	}
+
+	/**
+	 * Users the homeserver finds in its user directory, which users it includes depends on its configuration
+	 *
+	 * @return array{users: list<array{mxid: string, displayName: string}>, limited: bool}
+	 * @throws MatrixException
+	 */
+	public function searchUsers(string $searchTerm, int $limit): array {
+		$response = $this->transport->post(self::PREFIX . '/user_directory/search', [
+			'search_term' => $searchTerm,
+			'limit' => $limit,
+		]);
+
+		$users = [];
+		foreach (is_array($response['results'] ?? null) ? $response['results'] : [] as $user) {
+			if (!is_array($user) || !is_string($user['user_id'] ?? null) || $user['user_id'] === '') {
+				continue;
+			}
+			$users[] = [
+				'mxid' => $user['user_id'],
+				'displayName' => is_string($user['display_name'] ?? null) ? $user['display_name'] : '',
+			];
+		}
+		return [
+			'users' => $users,
+			'limited' => ($response['limited'] ?? false) === true,
+		];
 	}
 
 	/**

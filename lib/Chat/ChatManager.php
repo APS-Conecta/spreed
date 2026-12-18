@@ -30,6 +30,7 @@ use OCA\Talk\Participant;
 use OCA\Talk\ResponseDefinitions;
 use OCA\Talk\Room;
 use OCA\Talk\Service\AttachmentService;
+use OCA\Talk\Service\ConversationFolderService;
 use OCA\Talk\Service\ParticipantService;
 use OCA\Talk\Service\PollService;
 use OCA\Talk\Service\RoomService;
@@ -42,6 +43,7 @@ use OCP\Collaboration\Reference\IReferenceManager;
 use OCP\Comments\IComment;
 use OCP\Comments\MessageTooLongException;
 use OCP\Comments\NotFoundException;
+use OCP\DB\Exception;
 use OCP\EventDispatcher\IEventDispatcher;
 use OCP\ICache;
 use OCP\ICacheFactory;
@@ -72,6 +74,8 @@ use Psr\Log\LoggerInterface;
  */
 class ChatManager {
 	public const MAX_CHAT_LENGTH = 32000;
+	/** Markdown code blocks and inline code, to be used with the `sm` modifiers */
+	public const MARKDOWN_CODE_REGEX_NO_MODIFIERS = '^```.*?^```|^~~~.*?^~~~|`[^`\n]*`';
 
 	public const RATE_LIMIT_GUEST_MENTIONS_LIMIT = 50;
 	public const RATE_LIMIT_GUEST_MENTIONS_PERIOD = 24 * 60 * 60;
@@ -125,6 +129,7 @@ class ChatManager {
 		ICacheFactory $cacheFactory,
 		private readonly ITimeFactory $timeFactory,
 		private readonly AttachmentService $attachmentService,
+		private readonly ConversationFolderService $conversationFolderService,
 		private readonly IReferenceManager $referenceManager,
 		private readonly ILimiter $rateLimiter,
 		private readonly IRequest $request,
@@ -197,6 +202,7 @@ class ChatManager {
 		if ($chat->getMentionPermissions() === Room::MENTION_PERMISSIONS_EVERYONE || $participant?->hasModeratorPermissions()) {
 			$metadata[Message::METADATA_CAN_MENTION_ALL] = true;
 		}
+		$metadata = array_merge($metadata, $this->getActorParticipantTypeMetaData($participant, $actorType, $actorId));
 		$comment->setMetaData($metadata);
 
 		$this->setMessageExpiration($chat, $comment);
@@ -447,6 +453,7 @@ class ChatManager {
 		if ($threadId !== Thread::THREAD_NONE) {
 			$metadata[Message::METADATA_THREAD_ID] = $threadId;
 		}
+		$metadata = array_merge($metadata, $this->getActorParticipantTypeMetaData($participant, $actorType, $actorId));
 		$comment->setMetaData(array_merge($metadata, $extraMetaData));
 
 		$event = new BeforeChatMessageSentEvent($chat, $comment, $participant, $silent, $replyTo);
@@ -472,18 +479,16 @@ class ChatManager {
 				}
 			}
 
+			if ($verb === self::VERB_MESSAGE) {
+				$this->attachmentService->updateLinkAttachment($chat, $comment, false);
+			}
+
 			if (!$fromScheduledMessage && $participant instanceof Participant) {
 				$this->participantService->updateLastReadMessage($participant, $messageId);
 			}
 
 			// Update last_message
-			if ($comment->getActorType() !== Attendee::ACTOR_BOTS
-				|| $comment->getActorId() === Attendee::ACTOR_ID_CHANGELOG
-				|| str_starts_with((string)$comment->getActorId(), Attendee::ACTOR_BOT_PREFIX)) {
-				$this->roomService->setLastMessage($chat, $comment);
-			} else {
-				$this->roomService->setLastActivity($chat, $comment->getCreationDateTime());
-			}
+			$this->roomService->setLastMessage($chat, $comment);
 
 			$alreadyNotifiedUsers = [];
 			$usersDirectlyMentioned = $this->notifier->getMentionedUserIds($comment);
@@ -524,6 +529,22 @@ class ChatManager {
 		return $comment;
 	}
 
+	/**
+	 * Snapshot of the author's participant type at the time of posting, so
+	 * the role can be rendered without access to the participant list.
+	 *
+	 * @return array<string, int>
+	 */
+	protected function getActorParticipantTypeMetaData(?Participant $participant, string $actorType, string $actorId): array {
+		if ($participant === null
+			|| $participant->getAttendee()->getActorType() !== $actorType
+			|| $participant->getAttendee()->getActorId() !== $actorId) {
+			return [];
+		}
+
+		return [Message::METADATA_ACTOR_PARTICIPANT_TYPE => $participant->getAttendee()->getParticipantType()];
+	}
+
 	private function setMessageExpiration(Room $room, IComment $comment): void {
 		$messageExpiration = $room->getMessageExpiration();
 		if (!$messageExpiration) {
@@ -541,7 +562,11 @@ class ChatManager {
 	 * @param array $messageData
 	 * @throws ShareNotFound
 	 */
-	public function unshareFileOnMessageDelete(Room $room, Participant $participant, array $messageData): void {
+	public function unshareFileOnMessageDelete(Room $room, Participant $participant, IComment $comment, array $messageData): void {
+		if ($this->moveConversationFolderAttachment($comment, $room->getToken(), $messageData)) {
+			return;
+		}
+
 		if (!isset($messageData['message'], $messageData['parameters']['share']) || $messageData['message'] !== 'file_shared') {
 			// Not a file share
 			return;
@@ -566,6 +591,28 @@ class ChatManager {
 	}
 
 	/**
+	 * Move an attachment posted from the conversation folder into the non-shared Deleted folder
+	 *
+	 * @return bool Whether the message is a conversation folder attachment
+	 */
+	private function moveConversationFolderAttachment(IComment $comment, string $token, array $messageData): bool {
+		$ownerId = $messageData['parameters']['owner']
+			?? ($comment->getActorType() === Attendee::ACTOR_USERS ? $comment->getActorId() : '');
+		if (!isset($messageData['message'], $messageData['parameters']['fileId'])
+			|| $messageData['message'] !== 'file_shared'
+			|| $ownerId === '') {
+			return false;
+		}
+
+		try {
+			$this->conversationFolderService->moveToDeletedFolder($ownerId, $token, (int)$messageData['parameters']['fileId']);
+		} catch (\Exception $e) {
+			$this->logger->error('Failed to move attachment of deleted message', ['exception' => $e]);
+		}
+		return true;
+	}
+
+	/**
 	 * @throws ShareNotFound
 	 */
 	public function removePollOnMessageDelete(Room $room, Participant $participant, array $messageData, \DateTime $deletionTime): void {
@@ -580,6 +627,15 @@ class ChatManager {
 			$poll = $this->pollService->getPoll($room->getId(), (int)$messageData['parameters']['objectId']);
 		} catch (DoesNotExistException) {
 			return;
+		}
+
+		if (!$participant->hasModeratorPermissions(false)) {
+			$attendee = $participant->getAttendee();
+			if (!($attendee->getActorType() === $poll->getActorType()
+				&& $attendee->getActorId() === $poll->getActorId())) {
+				// Only moderators or the poll creator can delete it
+				return;
+			}
 		}
 
 		if ($poll->getStatus() === Poll::STATUS_CLOSED) {
@@ -604,15 +660,6 @@ class ChatManager {
 			}
 		}
 
-		if (!$participant->hasModeratorPermissions(false)) {
-			$attendee = $participant->getAttendee();
-			if (!($attendee->getActorType() === $poll->getActorType()
-				&& $attendee->getActorId() === $poll->getActorId())) {
-				// Only moderators or the poll creator can delete it
-				return;
-			}
-		}
-
 		$this->pollService->deleteByPollId($poll->getId());
 	}
 
@@ -627,7 +674,7 @@ class ChatManager {
 	public function deleteMessage(Room $chat, IComment $comment, Participant $participant, \DateTime $deletionTime): IComment {
 		if ($comment->getVerb() === self::VERB_OBJECT_SHARED) {
 			$messageData = json_decode($comment->getMessage(), true);
-			$this->unshareFileOnMessageDelete($chat, $participant, $messageData);
+			$this->unshareFileOnMessageDelete($chat, $participant, $comment, $messageData);
 			$this->removePollOnMessageDelete($chat, $participant, $messageData, $deletionTime);
 		}
 
@@ -658,6 +705,7 @@ class ChatManager {
 
 		$this->referenceManager->invalidateCache($chat->getToken());
 
+		/** @psalm-suppress ExpensiveMethodCall Deleting a message is a rare user action */
 		$this->unreadCountCache->clear($chat->getId() . '-');
 
 		if ($chat->getLastPinnedId() === $messageId) {
@@ -741,6 +789,8 @@ class ChatManager {
 
 		$wasSilent = $metaData[Message::METADATA_SILENT] ?? false;
 
+		$hadLink = $this->attachmentService->containsLink($comment->getMessage());
+
 		if (!$wasSilent) {
 			$mentionsBefore = $comment->getMentions();
 			$usersDirectlyMentionedBefore = $this->notifier->getMentionedUserIds($comment);
@@ -752,6 +802,9 @@ class ChatManager {
 		}
 
 		$this->commentsManager->save($comment);
+		if ($comment->getVerb() === self::VERB_MESSAGE) {
+			$this->attachmentService->updateLinkAttachment($chat, $comment, $hadLink);
+		}
 		$this->logModerationOfOthersMessage($chat, $comment, $participant, 'edited', Operation::MESSAGE_EDITED);
 		$this->referenceManager->invalidateCache($chat->getToken());
 
@@ -1352,7 +1405,43 @@ class ChatManager {
 	}
 
 	public function deleteExpiredMessages(): void {
+		$now = $this->timeFactory->getDateTime();
+		foreach ($this->commentsManager->getExpiredObjectSharedMessages() as ['token' => $token, 'comment' => $comment]) {
+			try {
+				$messageData = json_decode($comment->getMessage(), true, 512, JSON_THROW_ON_ERROR);
+			} catch (\JsonException) {
+				$this->logger->debug('Could not decode expired message {messageId}', ['messageId' => $comment->getId()]);
+				continue;
+			}
+			if (!is_array($messageData)) {
+				continue;
+			}
+			if (!$this->moveConversationFolderAttachment($comment, $token, $messageData)) {
+				$this->deleteShareOfExpiredMessage($messageData, $now);
+			}
+		}
+
 		$this->commentsManager->deleteCommentsExpiredAtObject('chat', '');
+		$this->attachmentService->deleteExpired($now);
+		$this->pollService->deleteExpired($now);
+	}
+
+	private function deleteShareOfExpiredMessage(array $messageData, \DateTime $now): void {
+		$shareId = $messageData['parameters']['share'] ?? '';
+		if ($shareId === '') {
+			return;
+		}
+
+		try {
+			$share = $this->shareProvider->getShareById((string)$shareId);
+			$shareExpiration = $share->getExpirationDate();
+			if ($shareExpiration !== null && $shareExpiration <= $now) {
+				$this->shareProvider->delete($share);
+			}
+		} catch (ShareNotFound) {
+		} catch (Exception $e) {
+			$this->logger->error('Failed to delete share {shareId} of expired message', ['shareId' => $shareId, 'exception' => $e]);
+		}
 	}
 
 	public function fileOfMessageExists(string $message): bool {

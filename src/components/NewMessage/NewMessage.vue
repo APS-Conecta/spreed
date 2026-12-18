@@ -9,7 +9,7 @@
 		:class="{ 'wrapper--narrow': isSidebar || isSmallMobile }">
 		<NewMessageTypingIndicator
 			v-if="showTypingStatus"
-			:token="token" />
+			:token />
 
 		<!--native file picker, hidden -->
 		<input
@@ -29,12 +29,12 @@
 			<NewMessageAttachments
 				v-if="showAttachmentsMenu"
 				class="new-message-form__attachments"
-				:token="token"
-				:disabled="disabled"
-				:canUploadFiles="canUploadFiles"
-				:canShareFiles="canShareFiles"
-				:canCreatePoll="canCreatePoll"
-				:canCreateThread="canCreateThread"
+				:token
+				:disabled
+				:canUploadFiles
+				:canShareFiles
+				:canCreatePoll
+				:canCreateThread
 				@openFileUpload="openFileUploadWindow"
 				@createThread="setCreateThread"
 				@handleFileShare="showFilePicker"
@@ -45,7 +45,7 @@
 				<NewMessageAbsenceInfo
 					v-if="!dialog && userAbsence"
 					class="new-message-form__note-content"
-					:userAbsence="userAbsence"
+					:userAbsence
 					:displayName="conversation.displayName" />
 
 				<NewMessageChatSummary
@@ -59,7 +59,7 @@
 						:setReturnFocus="getContenteditable"
 						@select="addEmoji">
 						<NcButton
-							:disabled="disabled"
+							:disabled
 							variant="tertiary"
 							:aria-label="t('spreed', 'Add emoji')"
 							:aria-haspopup="true">
@@ -112,13 +112,20 @@
 					type="warning"
 					:text="t('spreed', 'Adding a mention will only notify users who did not read the message.')" />
 
+				<!-- mention all participants warning -->
+				<NcNoteCard
+					v-if="showMentionAllWarning"
+					class="new-message-form__hint"
+					type="warning"
+					:text="mentionAllWarningText" />
+
 				<NcTextField
 					v-if="threadCreating"
 					ref="threadTitleInputRef"
 					v-model="threadTitle"
 					class="new-message-form__thread-title"
 					:label="t('spreed', 'Thread title')"
-					:disabled="disabled"
+					:disabled
 					:error="!!errorTitle"
 					:title="errorTitle"
 					showTrailingButton
@@ -135,9 +142,9 @@
 					v-model="text"
 					:class="{ 'new-message-form__input-rich--required': errorMessage }"
 					:title="errorMessage"
-					:autoComplete="autoComplete"
-					:disabled="disabled"
-					:userData="userData"
+					:autoComplete
+					:disabled
+					:userData
 					:menuContainer="container"
 					:placeholder="placeholderText"
 					:aria-label="placeholderText"
@@ -156,7 +163,7 @@
 			<!-- Silent chat -->
 			<NcActions
 				v-if="showSendActions"
-				:disabled="disabled"
+				:disabled
 				:aria-label="t('spreed', 'Send options')"
 				:title="t('spreed', 'Send options')"
 				forceMenu
@@ -264,7 +271,7 @@
 			<!-- Audio recorder -->
 			<NewMessageAudioRecorder
 				v-if="showAudioRecorder"
-				:disabled="disabled"
+				:disabled
 				@recording="handleRecording"
 				@audioFile="handleAudioFile" />
 
@@ -311,8 +318,8 @@
 
 				<NcButton
 					v-else
-					:disabled="disabled"
-					variant="tertiary"
+					:disabled
+					variant="secondary"
 					type="submit"
 					:title="sendMessageLabel"
 					:aria-label="sendMessageLabel"
@@ -328,8 +335,8 @@
 		<!-- New file creation dialog -->
 		<NewMessageNewFileDialog
 			v-if="showNewFileDialog !== -1"
-			:token="token"
-			:showNewFileDialog="showNewFileDialog"
+			:token
+			:showNewFileDialog
 			@dismiss="showNewFileDialog = -1" />
 	</div>
 </template>
@@ -337,7 +344,7 @@
 <script>
 import { showError, showSuccess, showWarning } from '@nextcloud/dialogs'
 import { getFilePickerBuilder } from '@nextcloud/dialogs'
-import { t } from '@nextcloud/l10n'
+import { n, t } from '@nextcloud/l10n'
 import { useHotKey } from '@nextcloud/vue/composables/useHotKey'
 import { useIsSmallMobile } from '@nextcloud/vue/composables/useIsMobile'
 import debounce from 'debounce'
@@ -387,18 +394,23 @@ import { useSettingsStore } from '../../stores/settings.ts'
 import { useTokenStore } from '../../stores/token.ts'
 import { useUploadStore } from '../../stores/upload.ts'
 import { fetchClipboardContent } from '../../utils/clipboard.js'
+import { allowsGuestUploads } from '../../utils/conversation.ts'
 import { convertToUnix, ONE_DAY_IN_MS } from '../../utils/formattedTime.ts'
 import { getCustomDateOptions } from '../../utils/getCustomDateOptions.ts'
+import { isCountedParticipant } from '../../utils/participants.ts'
 import {
 	getCurrentSelectionRange,
 	getRangeAtEnd,
 	insertTextInElement,
 	selectRange,
 } from '../../utils/selectionRange.ts'
-import { parseSpecialSymbols } from '../../utils/textParse.ts'
+import { hasAtAllMention, parseSpecialSymbols } from '../../utils/textParse.ts'
 import { mediaDevicesManager } from '../../utils/webrtc/index.js'
 
 const supportScheduleMessages = hasTalkFeature('local', 'scheduled-messages')
+
+// Participant count from which mentioning `@all` shows a warning
+const MENTION_ALL_WARNING_THRESHOLD = 20
 
 export default {
 	name: 'NewMessage',
@@ -648,8 +660,9 @@ export default {
 
 		canUploadFiles() {
 			// TODO attachments should be allowed on both instances?
-			return getTalkConfig(this.token, 'attachments', 'allowed')
-				&& this.canShareFiles
+			const hasOwnStorage = getTalkConfig(this.token, 'attachments', 'allowed') && !this.actorStore.isActorGuest
+			return (hasOwnStorage || allowsGuestUploads(this.conversation))
+				&& !this.conversation.remoteServer // no attachments support in federated conversations
 				&& !this.scheduleMessageTime && !this.showScheduledMessages
 		},
 
@@ -797,6 +810,33 @@ export default {
 
 			// TRANSLATORS: "... sent tomorrow, <March 18, 2026>"
 			return t('spreed', 'Message will be sent {datetimeString}', { datetimeString })
+		},
+
+		participantCount() {
+			return this.$store.getters.participantsList(this.token).filter(isCountedParticipant).length
+		},
+
+		canMentionAll() {
+			if (this.isOneToOne || this.conversation.type === CONVERSATION.TYPE.NOTE_TO_SELF) {
+				return false
+			}
+			return this.conversation.mentionPermissions !== CONVERSATION.MENTION_PERMISSIONS.MODERATORS
+				|| this.$store.getters.isModerator
+		},
+
+		showMentionAllWarning() {
+			return !this.silentChat
+				&& this.canMentionAll
+				&& (this.participantCount <= 1 // list not available, or not loaded (only self)
+					|| this.participantCount >= MENTION_ALL_WARNING_THRESHOLD)
+				&& hasAtAllMention(this.text)
+		},
+
+		mentionAllWarningText() {
+			if (this.participantCount <= 1) {
+				return t('spreed', 'This will notify all participants.')
+			}
+			return n('spreed', 'This will notify %n participant.', 'This will notify %n participants.', this.participantCount)
 		},
 	},
 
@@ -1113,8 +1153,8 @@ export default {
 			const payload = {
 				token: this.token,
 				uploadId: this.currentUploadId,
-				allowUpdate: this.supportConversationSubfolders ? this.uploadStore.allowUpdate : undefined,
-				compressImages: this.hasImages ? !this.uploadStore.skipCompression : undefined,
+				allowUpdate: this.supportConversationSubfolders ? this.uploadStore.allowEdit : undefined,
+				compressImages: this.hasImages ? !this.uploadStore.originalQuality : undefined,
 			}
 
 			// TODO drop with support for Nextcloud 27 and older (EOL in 06-2024):

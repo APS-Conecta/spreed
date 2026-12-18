@@ -11,7 +11,7 @@
 		<NcAppContent>
 			<router-view />
 		</NcAppContent>
-		<RightSidebar :isInCall="isInCall" />
+		<RightSidebar :isInCall />
 		<MediaSettings v-model:recordingConsentGiven="recordingConsentGiven" />
 		<SettingsDialog />
 		<ConversationSettingsDialog />
@@ -228,6 +228,7 @@ export default {
 			// or create BrowserSensitiveStorage for this purposes,
 			// if we have more than one source
 			BrowserStorage.removeItem('cachedConversations')
+			this.tokenStore.clearRecentTokens()
 		}
 
 		if (authorizedUser) {
@@ -361,6 +362,9 @@ export default {
 			 */
 			if (from.params.token !== to.params.token) {
 				this.tokenStore.updateToken(to.params.token ?? '')
+				if (to.params.token) {
+					this.tokenStore.addRecentToken(to.params.token)
+				}
 			}
 
 			/**
@@ -623,6 +627,11 @@ export default {
 </script>
 
 <style lang="scss">
+// Lift toasts above NewMessage input field
+:root {
+	--toast-offset-block-end: calc(var(--default-clickable-area) + var(--default-grid-baseline) * 4);
+}
+
 /* FIXME: remove after https://github.com/nextcloud/nextcloud-vue/issues/2097 is solved */
 .mx-datepicker-main.mx-datepicker-popup {
 	z-index: 10001 !important;

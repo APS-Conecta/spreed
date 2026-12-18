@@ -14,6 +14,7 @@ use OCA\Talk\MatterbridgeManager;
 use OCP\AppFramework\Http\TemplateResponse;
 use OCP\AppFramework\Services\IAppConfig;
 use OCP\AppFramework\Services\IInitialState;
+use OCP\Config\IUserConfig;
 use OCP\ICacheFactory;
 use OCP\IConfig;
 use OCP\IGroup;
@@ -33,6 +34,7 @@ class AdminSettings implements ISettings {
 		private readonly Config $talkConfig,
 		private readonly IConfig $serverConfig,
 		private readonly IAppConfig $appConfig,
+		private readonly IUserConfig $userConfig,
 		private readonly IInitialState $initialState,
 		private readonly ICacheFactory $memcacheFactory,
 		private readonly IGroupManager $groupManager,
@@ -69,16 +71,16 @@ class AdminSettings implements ISettings {
 	}
 
 	protected function initGeneralSettings(): void {
-		$this->initialState->provideInitialState(Config::DEFAULT_GROUP_NOTIFICATION, $this->appConfig->getAppValueInt(Config::DEFAULT_GROUP_NOTIFICATION));
-		$this->initialState->provideInitialState(Config::CONVERSATIONS_FILES, (int)$this->appConfig->getAppValueBool(Config::CONVERSATIONS_FILES));
-		$this->initialState->provideInitialState(Config::CONVERSATIONS_FILES_PUBLIC_SHARES, (int)$this->appConfig->getAppValueBool(Config::CONVERSATIONS_FILES_PUBLIC_SHARES));
+		$this->initialState->provideInitialState('default_group_notification', $this->appConfig->getAppValueInt(Config::DEFAULT_GROUP_NOTIFICATION));
+		$this->initialState->provideInitialState('conversations_files', (int)$this->appConfig->getAppValueBool(Config::CONVERSATIONS_FILES));
+		$this->initialState->provideInitialState('conversations_files_public_shares', (int)$this->appConfig->getAppValueBool(Config::CONVERSATIONS_FILES_PUBLIC_SHARES));
 		$this->initialState->provideInitialState('valid_apache_php_configuration', $this->validApachePHPConfiguration());
 	}
 
 	protected function initAllowedGroups(): void {
 		$this->initialState->provideInitialState('start_calls', $this->appConfig->getAppValueInt(Config::ALLOWED_START_CALLS));
 
-		$groups = $this->getGroupDetailsArray($this->appConfig->getAppValueArray('start_calls_groups'), 'start_calls_groups');
+		$groups = $this->getGroupDetailsArray($this->appConfig->getAppValueArray(Config::ALLOWED_START_CALLS_GROUPS), 'start_calls_groups');
 		$this->initialState->provideInitialState('start_calls_groups', $groups);
 
 		$groups = $this->getGroupDetailsArray($this->talkConfig->getAllowedConversationsGroupIds(), 'start_conversations');
@@ -94,11 +96,11 @@ class AdminSettings implements ISettings {
 	}
 
 	protected function initFederation(): void {
-		$this->initialState->provideInitialState('federation_enabled', $this->talkConfig->isFederationEnabled());
-		$this->initialState->provideInitialState('federation_incoming_enabled', $this->appConfig->getAppValueBool('federation_incoming_enabled', true));
-		$this->initialState->provideInitialState('federation_outgoing_enabled', $this->appConfig->getAppValueBool('federation_outgoing_enabled', true));
-		$this->initialState->provideInitialState('federation_only_trusted_servers', $this->appConfig->getAppValueBool('federation_only_trusted_servers'));
-		$this->initialState->provideInitialState('federation_allowed_groups', $this->getGroupDetailsArray($this->appConfig->getAppValueArray('federation_allowed_groups'), 'federation_allowed_groups'));
+		$this->initialState->provideInitialState('federation_enabled', $this->appConfig->getAppValueBool(Config::FEDERATION_ENABLED));
+		$this->initialState->provideInitialState('federation_incoming_enabled', $this->appConfig->getAppValueBool(Config::FEDERATION_INCOMING_ENABLED));
+		$this->initialState->provideInitialState('federation_outgoing_enabled', $this->appConfig->getAppValueBool(Config::FEDERATION_OUTGOING_ENABLED));
+		$this->initialState->provideInitialState('federation_only_trusted_servers', $this->appConfig->getAppValueBool(Config::FEDERATION_ONLY_TRUSTED_SERVERS));
+		$this->initialState->provideInitialState('federation_allowed_groups', $this->getGroupDetailsArray($this->appConfig->getAppValueArray(Config::ALLOWED_GROUPS_FEDERATION), Config::ALLOWED_GROUPS_FEDERATION));
 	}
 
 	protected function initMatterbridge(): void {
@@ -398,11 +400,11 @@ class AdminSettings implements ISettings {
 			['code' => 'ZW', 'name' => $this->l10n->t('Zimbabwe')],
 		];
 
-		$userLanguage = $this->serverConfig->getUserValue($this->currentUser->getUID(), 'core', 'lang', 'en');
+		$userLanguage = $this->userConfig->getValueString($this->currentUser->getUID(), 'core', 'lang', 'en');
 		if ($userLanguage === 'de_DE') { // hardcode de_DE to de because this is a quirk in Nextcloud itself
 			$userLanguage = 'de';
 		}
-		$userLocale = $this->serverConfig->getUserValue($this->currentUser->getUID(), 'core', 'locale', 'en_US');
+		$userLocale = $this->userConfig->getValueString($this->currentUser->getUID(), 'core', 'locale', 'en_US');
 		$guessCountry = 'US';
 		if (str_contains($userLocale, '_')) {
 			$guessCountry = substr($userLocale, strrpos($userLocale, '_') + 1);
@@ -461,15 +463,15 @@ class AdminSettings implements ISettings {
 	}
 
 	protected function initSIPBridge(): void {
-		$groups = $this->getGroupDetailsArray($this->talkConfig->getSIPGroups(), 'sip_bridge_groups');
+		$groups = $this->getGroupDetailsArray($this->appConfig->getAppValueArray(Config::ALLOWED_GROUPS_SIP), Config::ALLOWED_GROUPS_SIP);
 
 		$this->initialState->provideInitialState('sip_bridge_groups', $groups);
-		$this->initialState->provideInitialState('sip_bridge_shared_secret', $this->talkConfig->getSIPSharedSecret());
-		$this->initialState->provideInitialState('sip_bridge_dialin_info', $this->talkConfig->getDialInInfo());
-		$this->initialState->provideInitialState('sip_bridge_dialout', $this->talkConfig->isSIPDialOutEnabled());
-		$this->initialState->provideInitialState('sip_bridge_dialout_anonymous', $this->appConfig->getAppValueBool('sip_bridge_dialout_anonymous'));
-		$this->initialState->provideInitialState('sip_bridge_dialout_number', $this->serverConfig->getAppValue('spreed', 'sip_bridge_dialout_number', ''));
-		$this->initialState->provideInitialState('sip_bridge_dialout_prefix', $this->serverConfig->getAppValue('spreed', 'sip_bridge_dialout_prefix', '+'));
+		$this->initialState->provideInitialState('sip_bridge_shared_secret', $this->appConfig->getAppValueString(Config::SIP_BRIDGE_SHARED_SECRET));
+		$this->initialState->provideInitialState('sip_bridge_dialin_info', $this->appConfig->getAppValueString(Config::SIP_BRIDGE_DIALIN_INFO));
+		$this->initialState->provideInitialState('sip_bridge_dialout', $this->appConfig->getAppValueBool(Config::SIP_BRIDGE_DIALOUT));
+		$this->initialState->provideInitialState('sip_bridge_dialout_anonymous', $this->appConfig->getAppValueBool(Config::SIP_BRIDGE_DIALOUT_ANONYMOUS));
+		$this->initialState->provideInitialState('sip_bridge_dialout_number', $this->appConfig->getAppValueString(Config::SIP_BRIDGE_DIALOUT_NUMBER));
+		$this->initialState->provideInitialState('sip_bridge_dialout_prefix', $this->appConfig->getAppValueString(Config::SIP_BRIDGE_DIALOUT_PREFIX));
 	}
 
 	protected function getGroupDetailsArray(array $gids, string $configKey): array {
@@ -486,7 +488,7 @@ class AdminSettings implements ISettings {
 
 		if (count($gids) !== count($groups)) {
 			$gids = array_map(static fn (array $group) => $group['id'], $groups);
-			$this->serverConfig->setAppValue('spreed', $configKey, json_encode($gids));
+			$this->appConfig->setAppValueArray($configKey, $gids);
 		}
 
 		return $groups;

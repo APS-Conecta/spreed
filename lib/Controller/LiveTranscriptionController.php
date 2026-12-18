@@ -14,7 +14,6 @@ use OCA\Talk\Middleware\Attribute\RequireCallEnabled;
 use OCA\Talk\Middleware\Attribute\RequireModeratorOrNoLobby;
 use OCA\Talk\Middleware\Attribute\RequireModeratorParticipant;
 use OCA\Talk\Middleware\Attribute\RequireParticipant;
-use OCA\Talk\Middleware\Exceptions\MatrixUnsupportedFeatureException;
 use OCA\Talk\Participant;
 use OCA\Talk\ResponseDefinitions;
 use OCA\Talk\Room;
@@ -40,12 +39,13 @@ class LiveTranscriptionController extends AEnvironmentAwareOCSController {
 	/**
 	 * Enable the live transcription
 	 *
-	 * @return DataResponse<Http::STATUS_OK, null, array{}>|DataResponse<Http::STATUS_BAD_REQUEST, array{error: 'app'|'classified'|'in-call'}, array{}>
+	 * @return DataResponse<Http::STATUS_OK, null, array{}>|DataResponse<Http::STATUS_BAD_REQUEST, array{error: 'app'|'classified'|'in-call'}, array{}>|DataResponse<Http::STATUS_NOT_ACCEPTABLE, array{error: 'matrix'}, array{}>
 	 *
 	 * 200: Live transcription enabled successfully
-	 * 400: The external app "live_transcription" is not available
+	 * 400: The external app in Config::LIVE_TRANSCRIPTION_APP_ID for live transcription is not available
 	 * 400: The participant is not in the call
 	 * 400: The conversation is classified
+	 * 406: Live transcription is not available in Matrix conversations
 	 */
 	#[PublicPage]
 	#[RequireCallEnabled]
@@ -57,7 +57,7 @@ class LiveTranscriptionController extends AEnvironmentAwareOCSController {
 	])]
 	public function enable(): DataResponse {
 		if ($this->room->getObjectType() === Room::OBJECT_TYPE_MATRIX) {
-			throw new MatrixUnsupportedFeatureException();
+			return new DataResponse(['error' => 'matrix'], Http::STATUS_NOT_ACCEPTABLE);
 		}
 
 		if ($this->room->isClassified()) {
@@ -87,7 +87,7 @@ class LiveTranscriptionController extends AEnvironmentAwareOCSController {
 	 * @return DataResponse<Http::STATUS_OK, null, array{}>|DataResponse<Http::STATUS_BAD_REQUEST, array{error: 'app'|'in-call'}, array{}>
 	 *
 	 * 200: Live transcription stopped successfully
-	 * 400: The external app "live_transcription" is not available
+	 * 400: The external app in Config::LIVE_TRANSCRIPTION_APP_ID for live transcription is not available
 	 * 400: The participant is not in the call
 	 */
 	#[PublicPage]
@@ -121,7 +121,7 @@ class LiveTranscriptionController extends AEnvironmentAwareOCSController {
 	 * @return DataResponse<Http::STATUS_OK, array<string, TalkLiveTranscriptionLanguage>, array{}>|DataResponse<Http::STATUS_BAD_REQUEST, array{error: 'app'}, array{}>
 	 *
 	 * 200: Available languages got successfully
-	 * 400: The external app "live_transcription" is not available
+	 * 400: The external app in Config::LIVE_TRANSCRIPTION_APP_ID for live transcription is not available
 	 */
 	#[PublicPage]
 	#[ApiRoute(verb: 'GET', url: '/api/{apiVersion}/live-transcription/languages', requirements: [
@@ -150,8 +150,8 @@ class LiveTranscriptionController extends AEnvironmentAwareOCSController {
 	 * @return DataResponse<Http::STATUS_OK, array{originLanguages: array<string, TalkLiveTranscriptionLanguage>, targetLanguages: array<string, TalkLiveTranscriptionLanguage>, defaultTargetLanguageId: string}, array{}>|DataResponse<Http::STATUS_BAD_REQUEST, array{error: 'app'|'translations'}, array{}>
 	 *
 	 * 200: Available languages got successfully
-	 * 400: The external app "live_transcription" is not available or
-	 * translations are not supported.
+	 * 400: The external app in Config::LIVE_TRANSCRIPTION_APP_ID for live transcription is not available
+	 * or translations are not supported.
 	 */
 	#[PublicPage]
 	#[ApiRoute(verb: 'GET', url: '/api/{apiVersion}/live-transcription/translation-languages', requirements: [
@@ -176,7 +176,7 @@ class LiveTranscriptionController extends AEnvironmentAwareOCSController {
 	 * @return DataResponse<Http::STATUS_OK, null, array{}>|DataResponse<Http::STATUS_BAD_REQUEST, array{error: 'app'|'classified'}, array{}>|DataResponse<Http::STATUS_FORBIDDEN, array{error: 'app'}, array{}>
 	 *
 	 * 200: Language set successfully
-	 * 400: The external app "live_transcription" is not available
+	 * 400: The external app in Config::LIVE_TRANSCRIPTION_APP_ID for live transcription is not available
 	 * 400: The conversation is classified
 	 * 403: Participant is not a moderator
 	 */
@@ -214,7 +214,7 @@ class LiveTranscriptionController extends AEnvironmentAwareOCSController {
 	 * @return DataResponse<Http::STATUS_OK, null, array{}>|DataResponse<Http::STATUS_BAD_REQUEST, array{error: 'app'|'classified'|'translations'|'in-call'}, array{}>
 	 *
 	 * 200: Target language set successfully
-	 * 400: The external app "live_transcription" is not available or
+	 * 400: The external app in Config::LIVE_TRANSCRIPTION_APP_ID for live transcription is not available or
 	 * translations are not supported.
 	 * 400: The participant is not in the call.
 	 * 400: The conversation is classified

@@ -49,7 +49,9 @@ use OCA\Talk\Service\AttachmentService;
 use OCA\Talk\Service\AvatarService;
 use OCA\Talk\Service\BotService;
 use OCA\Talk\Service\ConversationFolderService;
+use OCA\Talk\Service\GuestUploadService;
 use OCA\Talk\Service\ParticipantService;
+use OCA\Talk\Service\PrivateReplyService;
 use OCA\Talk\Service\ProxyCacheMessageService;
 use OCA\Talk\Service\ReminderService;
 use OCA\Talk\Service\RoomFormatter;
@@ -63,10 +65,12 @@ use OCP\AppFramework\Db\DoesNotExistException;
 use OCP\AppFramework\Http;
 use OCP\AppFramework\Http\Attribute\ApiRoute;
 use OCP\AppFramework\Http\Attribute\NoAdminRequired;
+use OCP\AppFramework\Http\Attribute\NoCSRFRequired;
 use OCP\AppFramework\Http\Attribute\PublicPage;
 use OCP\AppFramework\Http\Attribute\RequestHeader;
 use OCP\AppFramework\Http\Attribute\UserRateLimit;
 use OCP\AppFramework\Http\DataResponse;
+use OCP\AppFramework\Http\FileDisplayResponse;
 use OCP\AppFramework\Services\IAppConfig;
 use OCP\AppFramework\Utility\ITimeFactory;
 use OCP\Collaboration\AutoComplete\IManager;
@@ -75,10 +79,14 @@ use OCP\Comments\IComment;
 use OCP\Comments\MessageTooLongException;
 use OCP\Comments\NotFoundException;
 use OCP\EventDispatcher\IEventDispatcher;
+use OCP\Files\File;
 use OCP\Files\FileInfo;
+use OCP\Files\IRootFolder;
 use OCP\Files\NotEnoughSpaceException;
 use OCP\Files\NotFoundException as FileNotFoundException;
+use OCP\Files\NotPermittedException;
 use OCP\IL10N;
+use OCP\IPreview;
 use OCP\IRequest;
 use OCP\IUserManager;
 use OCP\RichObjectStrings\InvalidObjectExeption;
@@ -149,9 +157,13 @@ class ChatController extends AEnvironmentAwareOCSController {
 		private readonly LoggerInterface $logger,
 		private readonly ScheduledMessageService $scheduledMessageManager,
 		private readonly ConversationFolderService $conversationFolderService,
+		private readonly GuestUploadService $guestUploadService,
 		private readonly Config $talkConfig,
 		private readonly SendService $matrixSendService,
 		private readonly SyncService $matrixSyncService,
+		private readonly PrivateReplyService $privateReplyService,
+		private readonly IRootFolder $rootFolder,
+		private readonly IPreview $previewManager,
 	) {
 		parent::__construct($appName, $request);
 	}
@@ -162,106 +174,27 @@ class ChatController extends AEnvironmentAwareOCSController {
 	 * @throws \DomainException When a 403 should be thrown
 	 */
 	private function resolveReplyTo(int $replyTo, string $replyToToken, string $actorType, string $actorId, \DateTime $creationDateTime): array {
-		$isPrivateReplyFromAnotherConvo = $replyToToken !== '';
+		if ($replyToToken !== '') {
+			$parent = $this->privateReplyService->createParent($this->room, $this->participant, $replyTo, $replyToToken, $actorType, $actorId, $creationDateTime, $this->l);
+			$parentMessage = $this->messageParser->createMessage($this->room, $this->participant, $parent, $this->l);
+			$this->messageParser->parseMessage($parentMessage);
+			return ['parent' => $parent, 'parentMessage' => $parentMessage];
+		}
 
 		try {
-			$targetParentRoom = $isPrivateReplyFromAnotherConvo ? $this->manager->getRoomByToken($replyToToken) : $this->room;
-			$parent = $this->chatManager->getParentComment($targetParentRoom, (string)$replyTo);
+			$parent = $this->chatManager->getParentComment($this->room, (string)$replyTo);
 		} catch (NotFoundException) {
 			throw new \InvalidArgumentException('reply-to', Http::STATUS_BAD_REQUEST);
 		}
 
-		if ($isPrivateReplyFromAnotherConvo) {
-			if ($targetParentRoom->isClassified()) {
-				// Messages of classified conversations can not be replied to privately
-				throw new \DomainException('reply-to', Http::STATUS_FORBIDDEN);
-			}
+		$parentMessage = $this->messageParser->createMessage($this->room, $this->participant, $parent, $this->l);
+		$this->messageParser->parseMessage($parentMessage);
 
-			if ($this->room->getType() !== Room::TYPE_ONE_TO_ONE) {
-				throw new \InvalidArgumentException('reply-to', Http::STATUS_BAD_REQUEST);
-			}
-
-			$parentActorId = $parent->getActorId();
-			$parentActorType = $parent->getActorType();
-			if ($parentActorType !== Attendee::ACTOR_USERS
-				|| $actorType !== Attendee::ACTOR_USERS) {
-				// Quoted actor or quoting actor is not a user
-				throw new \InvalidArgumentException('reply-to', Http::STATUS_BAD_REQUEST);
-			}
-
-			if ($parentActorId === $actorId) {
-				// Don't allow reply-private on own messages
-				throw new \InvalidArgumentException('reply-to', Http::STATUS_BAD_REQUEST);
-			}
-
-			$users = [$actorId, $parentActorId];
-			sort($users);
-			$name = json_encode($users);
-			if ($name !== $this->room->getName()) {
-				// Target conversation is not the one-to-one between both users (actor and parent actor).
-				throw new \DomainException('reply-to', Http::STATUS_FORBIDDEN);
-			}
-
-			try {
-				$targetParentParticipant = $this->participantService->getParticipantByActor($targetParentRoom, $actorType, $actorId);
-				$this->participantService->getParticipantByActor($targetParentRoom, $parentActorType, $parentActorId);
-			} catch (ParticipantNotFoundException) {
-				throw new \DomainException('reply-to', Http::STATUS_FORBIDDEN);
-			}
-
-			if ($targetParentRoom->getLobbyState() !== Webinary::LOBBY_NONE
-				&& !($targetParentParticipant->getPermissions() & Attendee::PERMISSIONS_LOBBY_IGNORE)) {
-				throw new \DomainException('reply-to', Http::STATUS_FORBIDDEN);
-			}
-
-			$originalParentMessage = $this->messageParser->createMessage($targetParentRoom, $this->participant, $parent, $this->l);
-			$this->messageParser->parseMessage($originalParentMessage);
-
-			if (!$originalParentMessage->isReplyable()) {
-				throw new \InvalidArgumentException('reply-to', Http::STATUS_BAD_REQUEST);
-			}
-
-			$originalMessageData = $originalParentMessage->toArray('json', null);
-			$originalMessageData['threadId'] = Thread::THREAD_NONE;
-			$originalMessageData['reactions'] = new \stdClass();
-			$originalMessageData['messageType'] = $originalParentMessage->getMessageType();
-
-			$extraMetaData = [
-				'replyToMessageId' => $replyTo,
-				'replyToConversationToken' => $replyToToken,
-				'replyToConversationName' => $targetParentRoom->getName(),
-				'replyToActorDisplayName' => $originalParentMessage->getActorDisplayName(),
-			];
-			$originalMessageData['metaData'] = array_merge($originalMessageData['metaData'] ?? [], $extraMetaData);
-			// Create a link message for the private reply
-			$copiedParent = $this->chatManager->sendMessage(
-				$this->room,
-				$this->participant,
-				$parentActorType,
-				$parentActorId,
-				ChatManager::VERB_PRIVATE_REPLY,
-				$creationDateTime,
-				null,
-				'',
-				true,
-				verb: ChatManager::VERB_PRIVATE_REPLY,
-				extraMetaData: [
-					'originalMessage' => $originalMessageData,
-				],
-			);
-
-			$parentMessage = $this->messageParser->createMessage($this->room, $this->participant, $copiedParent, $this->l);
-			$this->messageParser->parseMessage($parentMessage);
-		} else {
-			$parentMessage = $this->messageParser->createMessage($targetParentRoom, $this->participant, $parent, $this->l);
-			$this->messageParser->parseMessage($parentMessage);
-
-			if (!$parentMessage->isReplyable()) {
-				throw new \InvalidArgumentException('reply-to', Http::STATUS_BAD_REQUEST);
-			}
+		if (!$parentMessage->isReplyable()) {
+			throw new \InvalidArgumentException('reply-to', Http::STATUS_BAD_REQUEST);
 		}
 
-		return ['parent' => $isPrivateReplyFromAnotherConvo ? $copiedParent : $parent, 'parentMessage' => $parentMessage];
+		return ['parent' => $parent, 'parentMessage' => $parentMessage];
 	}
 	/**
 	 * @return list{0: Attendee::ACTOR_*, 1: string}
@@ -784,6 +717,11 @@ class ChatController extends AEnvironmentAwareOCSController {
 			return new DataResponse(['error' => 'object'], Http::STATUS_BAD_REQUEST);
 		}
 
+		if ($objectType === 'talk-poll') {
+			// Polls can only be posted via the PollController
+			return new DataResponse(['error' => 'object'], Http::STATUS_BAD_REQUEST);
+		}
+
 		[$actorType, $actorId] = $this->getActorInfo($actorDisplayName);
 		if (!$actorId) {
 			return new DataResponse(['error' => 'actor'], Http::STATUS_NOT_FOUND);
@@ -984,9 +922,11 @@ class ChatController extends AEnvironmentAwareOCSController {
 		 */
 
 		$attendee = $this->participant->getAttendee();
+		// Reactions and silent system messages don't update last_message, so the newest known id can be past it
+		$setToMessage = $this->isValidReadMarker($lastKnownMessageId) ? $lastKnownMessageId : $this->room->getLastMessageId();
 		if ($lookIntoFuture && $setReadMarker === 1
-			&& $lastKnownMessageId > $attendee->getLastReadMessage()) {
-			$this->participantService->updateLastReadMessage($this->participant, $lastKnownMessageId);
+			&& $setToMessage > $attendee->getLastReadMessage()) {
+			$this->participantService->updateLastReadMessage($this->participant, $setToMessage);
 		}
 
 		$currentUser = $this->userManager->get($this->userId);
@@ -1060,7 +1000,7 @@ class ChatController extends AEnvironmentAwareOCSController {
 		// }
 
 		$currentUser = $this->userManager->get($this->userId);
-		$batchSize = $this->appConfig->getAppValueInt('ai_unread_summary_batch_size', 500);
+		$batchSize = $this->appConfig->getAppValueInt(Config::AI_UNREAD_SUMMARY_BATCH_SIZE, 500);
 		$comments = $this->chatManager->waitForNewMessages($this->room, $fromMessageId, $batchSize, 0, $currentUser, true, false);
 		$this->sharePreloader->preloadShares($comments);
 
@@ -1192,7 +1132,7 @@ class ChatController extends AEnvironmentAwareOCSController {
 			}
 
 			if ($comment->getParentId() !== '0') {
-				$parentIds[$id] = $comment->getParentId();
+				$parentIds[$id] = (int)$comment->getParentId();
 			}
 
 			$threadId = (int)$comment->getTopmostParentId() ?: $id;
@@ -1227,7 +1167,7 @@ class ChatController extends AEnvironmentAwareOCSController {
 			// Parent was not skipped due to visibility, so we need to manually grab it.
 			if (!isset($commentIdToIndex[$parentId])) {
 				try {
-					$comment = $this->chatManager->getParentComment($this->room, $parentId);
+					$comment = $this->chatManager->getParentComment($this->room, (string)$parentId);
 					$message = $this->messageParser->createMessage($this->room, $this->participant, $comment, $this->l);
 					$this->messageParser->parseMessage($message);
 
@@ -1251,7 +1191,7 @@ class ChatController extends AEnvironmentAwareOCSController {
 					}
 
 					$loadedParents[$parentId] = [
-						'id' => (int)$parentId,
+						'id' => $parentId,
 						'deleted' => true,
 					];
 				} catch (NotFoundException) {
@@ -1260,7 +1200,7 @@ class ChatController extends AEnvironmentAwareOCSController {
 
 			// Message is not visible to the user
 			$messages[$commentKey]['parent'] = [
-				'id' => (int)$parentId,
+				'id' => $parentId,
 				'deleted' => true,
 			];
 		}
@@ -1357,6 +1297,119 @@ class ChatController extends AEnvironmentAwareOCSController {
 		}
 
 		return $this->prepareCommentsAsDataResponse(array_merge($commentsHistory, $commentsFuture));
+	}
+
+	/**
+	 * Get the preview of the file shared with a chat message
+	 *
+	 * Allows federated users to load previews from their own server
+	 *
+	 * @param int $messageId ID of the message
+	 * @psalm-param non-negative-int $messageId
+	 * @param int $x Width of the preview
+	 * @param int $y Height of the preview
+	 * @return FileDisplayResponse<Http::STATUS_OK, array{Content-Type: string}>|DataResponse<Http::STATUS_NOT_FOUND, array{error: 'file'}, array{}>
+	 *
+	 * 200: Preview returned
+	 * 404: Message has no file or no preview is available
+	 */
+	#[FederationSupported]
+	#[PublicPage]
+	#[NoCSRFRequired]
+	#[RequireModeratorOrNoLobby]
+	#[RequireParticipant]
+	#[RequestHeader(name: 'x-nextcloud-federation', description: 'Set to 1 when the request is performed by another Nextcloud Server to indicate a federation request', indirect: true)]
+	#[ApiRoute(verb: 'GET', url: '/api/{apiVersion}/chat/{token}/{messageId}/file/preview', requirements: [
+		'apiVersion' => '(v1)',
+		'token' => '[a-z0-9]{4,30}',
+		'messageId' => '[0-9]+',
+	])]
+	public function getMessageFilePreview(int $messageId, int $x = -1, int $y = -1): FileDisplayResponse|DataResponse {
+		if ($this->room->isFederatedConversation()) {
+			/** @var \OCA\Talk\Federation\Proxy\TalkV1\Controller\ChatController $proxy */
+			$proxy = \OCP\Server::get(\OCA\Talk\Federation\Proxy\TalkV1\Controller\ChatController::class);
+			return $proxy->getMessageFile($this->room, $this->participant, $messageId, 'preview', ['x' => $x, 'y' => $y]);
+		}
+
+		$file = $this->getFileOfMessage($messageId);
+		if ($file === null) {
+			return new DataResponse(['error' => 'file'], Http::STATUS_NOT_FOUND);
+		}
+
+		try {
+			$preview = $this->previewManager->getPreview($file, $x, $y, false);
+		} catch (FileNotFoundException|\InvalidArgumentException) {
+			return new DataResponse(['error' => 'file'], Http::STATUS_NOT_FOUND);
+		}
+
+		$response = new FileDisplayResponse($preview, Http::STATUS_OK, ['Content-Type' => $preview->getMimeType()]);
+		$response->cacheFor(60 * 60 * 24, false, true);
+		return $response;
+	}
+
+	/**
+	 * Get the content of the media file shared with a chat message
+	 *
+	 * Allows federated users to play audio and show GIFs from their own server
+	 *
+	 * @param int $messageId ID of the message
+	 * @psalm-param non-negative-int $messageId
+	 * @return FileDisplayResponse<Http::STATUS_OK, array{Content-Type: string}>|DataResponse<Http::STATUS_NOT_FOUND, array{error: 'file'}, array{}>
+	 *
+	 * 200: File content returned
+	 * 404: Message has no media file or downloading is not allowed
+	 */
+	#[FederationSupported]
+	#[PublicPage]
+	#[NoCSRFRequired]
+	#[RequireModeratorOrNoLobby]
+	#[RequireParticipant]
+	#[RequestHeader(name: 'x-nextcloud-federation', description: 'Set to 1 when the request is performed by another Nextcloud Server to indicate a federation request', indirect: true)]
+	#[ApiRoute(verb: 'GET', url: '/api/{apiVersion}/chat/{token}/{messageId}/file/content', requirements: [
+		'apiVersion' => '(v1)',
+		'token' => '[a-z0-9]{4,30}',
+		'messageId' => '[0-9]+',
+	])]
+	public function getMessageFileContent(int $messageId): FileDisplayResponse|DataResponse {
+		if ($this->room->isFederatedConversation()) {
+			/** @var \OCA\Talk\Federation\Proxy\TalkV1\Controller\ChatController $proxy */
+			$proxy = \OCP\Server::get(\OCA\Talk\Federation\Proxy\TalkV1\Controller\ChatController::class);
+			return $proxy->getMessageFile($this->room, $this->participant, $messageId, 'content');
+		}
+
+		$file = $this->getFileOfMessage($messageId, true);
+		if ($file === null) {
+			return new DataResponse(['error' => 'file'], Http::STATUS_NOT_FOUND);
+		}
+
+		return new FileDisplayResponse($file, Http::STATUS_OK, ['Content-Type' => $file->getMimeType()]);
+	}
+
+	/**
+	 * The message is parsed for the current participant, so only files they
+	 * can see in the chat are returned.
+	 */
+	protected function getFileOfMessage(int $messageId, bool $mediaOnly = false): ?File {
+		try {
+			$comment = $this->chatManager->getComment($this->room, (string)$messageId);
+		} catch (NotFoundException) {
+			return null;
+		}
+
+		$message = $this->messageParser->createMessage($this->room, $this->participant, $comment, $this->l);
+		$this->messageParser->parseMessage($message);
+		$parameter = $message->getMessageParameters()['file'] ?? null;
+		if (!$message->getVisibility() || !is_array($parameter) || ($parameter['type'] ?? '') !== 'file') {
+			return null;
+		}
+
+		if ($mediaOnly && (($parameter['hide-download'] ?? 'no') === 'yes'
+			|| !preg_match('/^(image|audio|video)\//', (string)($parameter['mimetype'] ?? '')))) {
+			return null;
+		}
+
+		$file = $this->rootFolder->getFirstNodeById((int)$parameter['id']);
+		return $file instanceof File ? $file : null;
 	}
 
 	/**
@@ -1582,6 +1635,7 @@ class ChatController extends AEnvironmentAwareOCSController {
 				|| $this->room->getType() === Room::TYPE_ONE_TO_ONE_FORMER);
 		if (!($isOwnMessage || $isBotInOneToOne)
 			&& (!$this->participant->hasModeratorPermissions(false)
+				|| !$this->appConfig->getAppValueBool(Config::MODERATORS_EDIT_MESSAGES)
 				|| $this->room->getType() === Room::TYPE_ONE_TO_ONE
 				|| $this->room->getType() === Room::TYPE_ONE_TO_ONE_FORMER)) {
 			// Actor is not a moderator or not the owner of the message
@@ -1828,6 +1882,11 @@ class ChatController extends AEnvironmentAwareOCSController {
 				continue;
 			}
 
+			if ($room->getLobbyState() !== Webinary::LOBBY_NONE
+				&& !($participant->getPermissions() & Attendee::PERMISSIONS_LOBBY_IGNORE)) {
+				continue;
+			}
+
 			$message = $this->messageParser->createMessage($room, $participant, $comment, $this->l);
 			$this->messageParser->parseMessage($message);
 
@@ -1870,6 +1929,13 @@ class ChatController extends AEnvironmentAwareOCSController {
 		$message['metaData'] = array_merge($metaData, $message['metaData'] ?? []);
 
 		return $message;
+	}
+
+	/**
+	 * A marker beyond every message can never be lowered by polling again, and clients seed their offset from it.
+	 */
+	private function isValidReadMarker(int $messageId): bool {
+		return $messageId <= $this->room->getLastMessageId() || $this->room->isFederatedConversation();
 	}
 
 	/**
@@ -1969,6 +2035,9 @@ class ChatController extends AEnvironmentAwareOCSController {
 	])]
 	public function setReadMarker(?int $lastReadMessage = null): DataResponse {
 		$setToMessage = $lastReadMessage ?? $this->room->getLastMessageId();
+		if (!$this->isValidReadMarker($setToMessage)) {
+			$setToMessage = $this->room->getLastMessageId();
+		}
 		if ($setToMessage === 0) {
 			/**
 			 * Frontend and Desktop don't get chat context with ID 0,
@@ -2103,6 +2172,7 @@ class ChatController extends AEnvironmentAwareOCSController {
 			Attachment::TYPE_AUDIO,
 			Attachment::TYPE_DECK_CARD,
 			Attachment::TYPE_FILE,
+			Attachment::TYPE_LINK,
 			Attachment::TYPE_LOCATION,
 			Attachment::TYPE_MEDIA,
 			Attachment::TYPE_OTHER,
@@ -2118,6 +2188,7 @@ class ChatController extends AEnvironmentAwareOCSController {
 				// Attachment::TYPE_AUDIO,
 				Attachment::TYPE_DECK_CARD,
 				// Attachment::TYPE_FILE,
+				Attachment::TYPE_LINK,
 				Attachment::TYPE_LOCATION,
 				// Attachment::TYPE_MEDIA,
 				// Attachment::TYPE_OTHER,
@@ -2132,7 +2203,7 @@ class ChatController extends AEnvironmentAwareOCSController {
 		// Get all attachments
 		foreach ($objectTypes as $objectType) {
 			$attachments = $this->attachmentService->getAttachmentsByType($this->room, $objectType, 0, $limit);
-			$messageIdsByType[$objectType] = array_map(static fn (Attachment $attachment): string => (string)$attachment->getMessageId(), $attachments);
+			$messageIdsByType[$objectType] = array_map(static fn (Attachment $attachment): int => $attachment->getMessageId(), $attachments);
 		}
 
 		$messages = $this->getMessagesForRoom(array_merge(...array_values($messageIdsByType)));
@@ -2341,7 +2412,7 @@ class ChatController extends AEnvironmentAwareOCSController {
 	}
 
 	/**
-	 * @return array<string, TalkChatMessage>
+	 * @return array<int, TalkChatMessage>
 	 */
 	protected function getMessagesForRoom(array $messageIds): array {
 		$comments = $this->chatManager->getMessagesForRoomById($this->room, $messageIds);
@@ -2367,7 +2438,7 @@ class ChatController extends AEnvironmentAwareOCSController {
 			}
 
 			$threadId = (int)$comment->getTopmostParentId() ?: (int)$comment->getId();
-			$messages[$comment->getId()] = $message->toArray($this->getResponseFormat(), $threads[$threadId] ?? null);
+			$messages[(int)$comment->getId()] = $message->toArray($this->getResponseFormat(), $threads[$threadId] ?? null);
 		}
 
 		return $messages;
@@ -2505,27 +2576,52 @@ class ChatController extends AEnvironmentAwareOCSController {
 	 *    original desired name as `fileName`.  The server moves the file from Draft
 	 *    into the shared subfolder, resolves any conflicts, and posts the message.
 	 *
+	 * Guests, email guests and users with a quota of 0 get a temporary upload
+	 * link instead, when a moderator allowed guest uploads: PUT
+	 * the file to `public.php/dav/files/{uploadToken}/{file name}`.
+	 *
 	 * @param list<string> $fileNames Desired filenames to probe
 	 * @param bool $allowUpdate Allow recipients to modify shared files
-	 * @return DataResponse<Http::STATUS_OK, array{folder: string, renames: list<array<string, string>>}, array{}>|DataResponse<Http::STATUS_INTERNAL_SERVER_ERROR|Http::STATUS_INSUFFICIENT_STORAGE|Http::STATUS_NOT_IMPLEMENTED, array{error: string}, array{}>
+	 * @param bool $supportsUploadLink Whether the client can upload through an upload link
+	 * @return DataResponse<Http::STATUS_OK, array{folder: string, renames: list<array<string, string>>, uploadToken?: string, uploadPassword?: string}, array{}>|DataResponse<Http::STATUS_FORBIDDEN|Http::STATUS_TOO_MANY_REQUESTS|Http::STATUS_INTERNAL_SERVER_ERROR|Http::STATUS_INSUFFICIENT_STORAGE|Http::STATUS_NOT_IMPLEMENTED, array{error: string}, array{}>
 	 *
-	 * 200: Draft folder path and rename map returned
+	 * 200: Draft folder path or upload link and rename map returned
+	 * 403: Guest uploads are not allowed in this conversation
+	 * 429: Too many guest uploads
 	 * 500: Could not prepare the conversation folder
 	 * 501: Conversation subfolders feature is disabled
 	 * 507: User storage quota exceeded
 	 */
-	#[NoAdminRequired]
+	#[PublicPage]
 	#[RequireModeratorOrNoLobby]
-	#[RequireLoggedInParticipant]
+	#[RequireParticipant]
 	#[RequirePermission(permission: RequirePermission::CHAT)]
 	#[RequireReadWriteConversation]
 	#[ApiRoute(verb: 'POST', url: '/api/{apiVersion}/chat/{token}/attachment/folder', requirements: [
 		'apiVersion' => '(v1)',
 		'token' => '[a-z0-9]{4,30}',
 	])]
-	public function probeAttachmentFolder(array $fileNames = [], bool $allowUpdate = false): DataResponse {
-		/** @var string $uid — non-null, guaranteed by RequireLoggedInParticipant */
-		$uid = $this->userId;
+	public function probeAttachmentFolder(array $fileNames = [], bool $allowUpdate = false, bool $supportsUploadLink = false): DataResponse {
+		if (!$this->guestUploadService->hasOwnStorage($this->participant)) {
+			if (!$supportsUploadLink) {
+				return $this->noStorageResponse();
+			}
+
+			try {
+				$folders = $this->guestUploadService->getUploadFolders($this->participant, $this->room);
+				$uploadLink = $this->guestUploadService->createUploadLink($this->participant, $this->room, $folders['draftFolder']);
+			} catch (IRateLimitExceededException) {
+				return new DataResponse(['error' => $this->l->t('Too many uploads, please try again later')], Http::STATUS_TOO_MANY_REQUESTS);
+			} catch (\Exception $e) {
+				$this->logger->info('probeAttachmentFolder: guest uploads refused: {error}', ['error' => $e->getMessage()]);
+				return $this->noStorageResponse();
+			}
+
+			$renames = $this->conversationFolderService->probeFilenames($folders['guestsFolder'], $fileNames);
+			return new DataResponse(['folder' => '', 'renames' => $renames] + $uploadLink);
+		}
+
+		$uid = $this->participant->getAttendee()->getActorId();
 
 		if (!$this->talkConfig->isConversationSubfoldersEnabled()) {
 			$this->conversationFolderService->ensureAttachmentFolderExists($uid);
@@ -2554,6 +2650,16 @@ class ChatController extends AEnvironmentAwareOCSController {
 	}
 
 	/**
+	 * @return DataResponse<Http::STATUS_FORBIDDEN|Http::STATUS_INSUFFICIENT_STORAGE, array{error: string}, array{}>
+	 */
+	private function noStorageResponse(): DataResponse {
+		if ($this->participant->getAttendee()->getActorType() === Attendee::ACTOR_USERS) {
+			return new DataResponse(['error' => $this->l->t('Storage quota exceeded')], Http::STATUS_INSUFFICIENT_STORAGE);
+		}
+		return new DataResponse(['error' => $this->l->t('Uploading files is not allowed in this conversation')], Http::STATUS_FORBIDDEN);
+	}
+
+	/**
 	 * Post a file from the conversation Draft folder as a chat message
 	 *
 	 * The file must be inside the Draft folder returned by the probe endpoint.
@@ -2570,40 +2676,49 @@ class ChatController extends AEnvironmentAwareOCSController {
 	 * @param string $fileName Desired final file name; the service resolves conflicts
 	 *                         by appending " (1)", " (2)", … if already taken
 	 * @param bool $allowUpdate Allow recipients to modify shared files
-	 * @return DataResponse<Http::STATUS_OK, array{renames: list<array<string, string>>}, array{}>|DataResponse<Http::STATUS_NOT_FOUND|Http::STATUS_UNPROCESSABLE_ENTITY|Http::STATUS_INTERNAL_SERVER_ERROR|Http::STATUS_INSUFFICIENT_STORAGE|Http::STATUS_BAD_REQUEST|Http::STATUS_NOT_IMPLEMENTED, array{error: string}, array{}>
+	 * @param string $uploadToken Upload link from the probe endpoint, for participants without storage
+	 * @return DataResponse<Http::STATUS_OK, array{renames: list<array<string, string>>}, array{}>|DataResponse<Http::STATUS_NOT_FOUND|Http::STATUS_UNPROCESSABLE_ENTITY|Http::STATUS_INTERNAL_SERVER_ERROR|Http::STATUS_INSUFFICIENT_STORAGE|Http::STATUS_BAD_REQUEST|Http::STATUS_FORBIDDEN|Http::STATUS_NOT_IMPLEMENTED, array{error: string}, array{}>
 	 *
 	 * 200: File moved from Draft and posted as chat message
 	 * 400: Path does not point to a file
+	 * 403: Guest uploads are not allowed in this conversation
 	 * 404: File not found
 	 * 422: File is not inside the conversation Draft folder for this room
 	 * 500: Could not prepare the conversation folder
 	 * 501: Conversation subfolders feature is disabled
 	 * 507: User storage quota exceeded
 	 */
-	#[NoAdminRequired]
+	#[PublicPage]
 	#[RequireModeratorOrNoLobby]
-	#[RequireLoggedInParticipant]
+	#[RequireParticipant]
 	#[RequirePermission(permission: RequirePermission::CHAT)]
 	#[RequireReadWriteConversation]
 	#[ApiRoute(verb: 'POST', url: '/api/{apiVersion}/chat/{token}/attachment', requirements: [
 		'apiVersion' => '(v1)',
 		'token' => '[a-z0-9]{4,30}',
 	])]
-	public function postAttachmentToRoom(string $filePath, string $referenceId, string $talkMetaData = '', string $fileName = '', bool $allowUpdate = false): DataResponse {
+	public function postAttachmentToRoom(string $filePath, string $referenceId, string $talkMetaData = '', string $fileName = '', bool $allowUpdate = false, string $uploadToken = ''): DataResponse {
 		if (!$this->talkConfig->isConversationSubfoldersEnabled()) {
 			return new DataResponse(['error' => $this->l->t('Conversation subfolders are disabled')], Http::STATUS_NOT_IMPLEMENTED);
 		}
 
-		/** @var string $uid — non-null, guaranteed by RequireLoggedInParticipant */
-		$uid = $this->userId;
+		$hasOwnStorage = $this->guestUploadService->hasOwnStorage($this->participant);
+		$uid = $this->participant->getAttendee()->getActorId();
 
 		// Ensure the user's conversation subfolder exists and is shared with
 		// the room.  The service creates the full folder hierarchy if missing.
 		try {
-			$subfolder = $this->conversationFolderService->getOrCreateSubfolder($uid, $this->room, $allowUpdate);
-			$draftFolder = $this->conversationFolderService->getOrCreateDraftFolder($subfolder);
+			if ($hasOwnStorage) {
+				$subfolder = $this->conversationFolderService->getOrCreateSubfolder($uid, $this->room, $allowUpdate);
+				$draftFolder = $this->conversationFolderService->getOrCreateDraftFolder($subfolder);
+			} else {
+				['guestsFolder' => $subfolder, 'draftFolder' => $draftFolder] = $this->guestUploadService->getUploadFolders($this->participant, $this->room);
+				$draftFolder = $this->guestUploadService->getUploadFolder($this->participant, $this->room, $draftFolder, $uploadToken);
+			}
 		} catch (NotEnoughSpaceException) {
 			return new DataResponse(['error' => $this->l->t('Storage quota exceeded')], Http::STATUS_INSUFFICIENT_STORAGE);
+		} catch (NotPermittedException) {
+			return $this->noStorageResponse();
 		} catch (\Exception $e) {
 			$this->logger->error('postAttachmentToRoom: failed to prepare conversation folder: {error}', [
 				'error' => $e->getMessage(),
@@ -2614,8 +2729,10 @@ class ChatController extends AEnvironmentAwareOCSController {
 
 		// Look up the file in the caller's file tree.
 		try {
-			$node = $this->conversationFolderService->getFileNode($uid, $filePath);
-		} catch (FileNotFoundException) {
+			$node = $hasOwnStorage
+				? $this->conversationFolderService->getFileNode($uid, $filePath)
+				: $draftFolder->get(basename($filePath));
+		} catch (FileNotFoundException|NotPermittedException) {
 			return new DataResponse(['error' => $this->l->t('File not found')], Http::STATUS_NOT_FOUND);
 		}
 		if ($node->getType() !== FileInfo::TYPE_FILE) {
@@ -2658,8 +2775,9 @@ class ChatController extends AEnvironmentAwareOCSController {
 
 		$silent = (bool)($metaData[Message::METADATA_SILENT] ?? false);
 		$replyToId = isset($metaData['replyTo']) ? (int)$metaData['replyTo'] : null;
+		$replyToToken = $metaData['replyToToken'] ?? '';
 		$threadId = isset($metaData['threadId']) ? (int)$metaData['threadId'] : 0;
-		unset($metaData['replyTo'], $metaData['threadId'], $metaData[Message::METADATA_SILENT]);
+		unset($metaData['replyTo'], $metaData['replyToToken'], $metaData['threadId'], $metaData[Message::METADATA_SILENT]);
 
 		$threadTitle = '';
 		if (isset($metaData['threadTitle'])) {
@@ -2670,7 +2788,22 @@ class ChatController extends AEnvironmentAwareOCSController {
 		}
 
 		$replyToComment = null;
-		if ($replyToId !== null) {
+		if ($replyToId !== null && is_string($replyToToken) && $replyToToken !== '') {
+			try {
+				$replyToComment = $this->privateReplyService->createParent(
+					$this->room,
+					$this->participant,
+					$replyToId,
+					$replyToToken,
+					$this->participant->getAttendee()->getActorType(),
+					$this->participant->getAttendee()->getActorId(),
+					$this->timeFactory->getDateTime(),
+					$this->l,
+				);
+			} catch (\InvalidArgumentException|\DomainException) {
+				// Invalid private reply — ignore.
+			}
+		} elseif ($replyToId !== null) {
 			try {
 				$replyToComment = $this->chatManager->getComment($this->room, (string)$replyToId);
 			} catch (\Exception) {
@@ -2683,12 +2816,16 @@ class ChatController extends AEnvironmentAwareOCSController {
 		// Create the file_shared system message referencing the file by node ID.
 		// The parameters use 'fileId' instead of 'share' so no per-file TYPE_ROOM
 		// share is needed; access is controlled by the folder-level share.
+		$parameters = ['fileId' => (string)$node->getId(), 'metaData' => $metaData];
+		if (!$hasOwnStorage) {
+			$parameters['owner'] = $this->room->getGuestsFolderOwner();
+		}
 		$comment = $this->chatManager->addSystemMessage(
 			$this->room,
 			$this->participant,
-			Attendee::ACTOR_USERS,
-			$uid,
-			json_encode(['message' => 'file_shared', 'parameters' => ['fileId' => (string)$node->getId(), 'metaData' => $metaData]]),
+			$this->participant->getAttendee()->getActorType(),
+			$this->participant->getAttendee()->getActorId(),
+			json_encode(['message' => 'file_shared', 'parameters' => $parameters], JSON_THROW_ON_ERROR),
 			$this->timeFactory->getDateTime(),
 			true,
 			$referenceId !== '' ? $referenceId : null,
@@ -2697,6 +2834,24 @@ class ChatController extends AEnvironmentAwareOCSController {
 			$silent,
 			$threadId,
 		);
+
+		if (!$hasOwnStorage) {
+			try {
+				$this->guestUploadService->finishUpload($draftFolder);
+			} catch (FileNotFoundException) {
+				// A parallel upload through the same link already cleaned up
+			} catch (\Exception $e) {
+				$this->logger->warning('Could not clean up the upload link of conversation ' . $this->room->getToken(), ['exception' => $e]);
+			}
+		}
+
+		if ($this->room->getObjectType() === Room::OBJECT_TYPE_MATRIX && $node instanceof File) {
+			try {
+				$this->matrixSendService->sendFile($this->room, $comment, $node, $metaData['caption'] ?? '');
+			} catch (SendException $e) {
+				$this->logger->warning('Attachment could not be uploaded to the Matrix room of conversation ' . $this->room->getToken(), ['exception' => $e]);
+			}
+		}
 
 		if ($createThread) {
 			$thread = $this->threadService->createThread($this->room, (int)$comment->getId(), $threadTitle);

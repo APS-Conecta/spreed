@@ -31,8 +31,14 @@ use OCP\DB\Types;
  * @method ?int getMegolmIndex()
  * @method void setCiphertext(?string $ciphertext)
  * @method ?string getCiphertext()
+ * @method void setMegolmSenderKey(?string $megolmSenderKey)
+ * @method ?string getMegolmSenderKey()
+ * @method void setAuthenticated(bool $authenticated)
+ * @method bool getAuthenticated()
  * @method void setMediaKeys(?string $mediaKeys)
  * @method ?string getMediaKeys()
+ * @method void setOriginServerTs(int $originServerTs)
+ * @method int getOriginServerTs()
  */
 class EventMap extends SnowflakeAwareEntity {
 	/** Id of the MatrixRoom entity */
@@ -45,10 +51,16 @@ class EventMap extends SnowflakeAwareEntity {
 	/** Megolm session and message index of encrypted events, an index is only used once */
 	protected ?string $megolmSession = null;
 	protected ?int $megolmIndex = null;
+	/** Identity key of the device of the Megolm session */
+	protected ?string $megolmSenderKey = null;
+	/** Whether the event was decrypted with a session that the device sent itself */
+	protected bool $authenticated = false;
 	/** Content of an encrypted event that waits for its key */
 	protected ?string $ciphertext = null;
 	/** Encrypted JSON with the key, IV and hash of an encrypted attachment */
 	protected ?string $mediaKeys = null;
+	/** Time of the event on the homeserver in milliseconds */
+	protected int $originServerTs = 0;
 
 	public function __construct() {
 		$this->addType('matrixRoomId', Types::STRING);
@@ -58,7 +70,10 @@ class EventMap extends SnowflakeAwareEntity {
 		$this->addType('commentId', Types::BIGINT);
 		$this->addType('megolmSession', Types::STRING);
 		$this->addType('megolmIndex', Types::BIGINT);
+		$this->addType('megolmSenderKey', Types::STRING);
+		$this->addType('authenticated', Types::BOOLEAN);
 		$this->addType('ciphertext', Types::TEXT);
 		$this->addType('mediaKeys', Types::TEXT);
+		$this->addType('originServerTs', Types::BIGINT);
 	}
 }

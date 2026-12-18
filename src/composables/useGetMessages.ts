@@ -16,7 +16,6 @@ import type {
 
 import { isCancel } from '@nextcloud/axios'
 import { subscribe, unsubscribe } from '@nextcloud/event-bus'
-import { t } from '@nextcloud/l10n'
 import { computed, inject, onBeforeUnmount, provide, ref, watch } from 'vue'
 import { START_LOCATION, useRoute } from 'vue-router'
 import { useStore } from 'vuex'
@@ -143,6 +142,8 @@ export function useGetMessagesProvider() {
 				store.dispatch('cancelPollNewMessages', { requestId: oldToken })
 				chatRelaySupported = null
 				clearInterval(fallbackPollInterval)
+				clearTimeout(pollingTimeout)
+				pollingTimeout = undefined
 			}
 
 			if (newToken && canGetMessages) {
@@ -182,6 +183,7 @@ export function useGetMessagesProvider() {
 		store.dispatch('cancelPollNewMessages', { requestId: currentToken.value })
 		clearInterval(pollingTimeout)
 		clearInterval(expirationInterval)
+		clearInterval(fallbackPollInterval)
 	})
 
 	/**
@@ -280,7 +282,9 @@ export function useGetMessagesProvider() {
 				// message is the first one in the block, try to get some messages above
 				isInitialisingMessages.value = true
 				await getOldMessages(token, false, { messageId, threadId })
-				isInitialisingMessages.value = false
+				if (currentToken.value === token) {
+					isInitialisingMessages.value = false
+				}
 			}
 		}
 
@@ -345,6 +349,11 @@ export function useGetMessagesProvider() {
 			}
 		} else {
 			await checkContextAndFocusMessage(token, contextMessageId.value, contextThreadId.value, focusMessageId !== null)
+		}
+
+		if (currentToken.value !== token) {
+			// Switched away while loading, the new conversation owns the state now
+			return
 		}
 
 		isInitialisingMessages.value = false
@@ -570,6 +579,9 @@ export function useGetMessagesProvider() {
 
 			clearTimeout(pollingTimeout)
 			if (chatRelaySupported) {
+				if (lastKnownMessageId) {
+					chatStore.setLastServerResponseId(token, chatStore.getLastServerResponseId(token) ?? lastKnownMessageId)
+				}
 				restartFallbackPollNewMessages()
 				return
 			}
@@ -719,13 +731,6 @@ export function useGetMessagesProvider() {
 		if (isFileShareMessage(message) || (message.parent && 'messageParameters' in message.parent && isFileShareMessage(message.parent))) {
 			tryPollNewMessages()
 			return
-		}
-
-		// Patch for federated conversations: disable unsupported file shares
-		if (conversation?.remoteServer && isFileShareMessage(message)
-			&& [MESSAGE.TYPE.COMMENT, MESSAGE.TYPE.VOICE_MESSAGE, MESSAGE.TYPE.RECORD_VIDEO, MESSAGE.TYPE.RECORD_AUDIO].includes(message.messageType)) {
-			message.message = '*' + t('spreed', 'File shares are currently not supported in federated conversations') + '*'
-			delete message.messageParameters.file
 		}
 
 		chatStore.processChatBlocks(token, [message], { mergeBy: chatStore.getLastKnownId(token) })

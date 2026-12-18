@@ -15,9 +15,9 @@ import ConversationTagHeader from './ConversationTagHeader.vue'
 import { AVATAR, CONVERSATION } from '../../../constants.ts'
 import { useConversationTagsStore } from '../../../stores/conversationTags.ts'
 import { useSettingsStore } from '../../../stores/settings.ts'
-import { hasCall, hasUnreadMentions, hasUnreadMessages } from '../../../utils/conversation.ts'
+import { hasCall, hasUnreadMentions, hasUnreadMentionsOrImportant, hasUnreadMessages } from '../../../utils/conversation.ts'
 
-export type VirtualListItem = (Conversation | TagHeaderItem) & { _key?: string }
+export type VirtualListItem = (Conversation | TagHeaderItem) & { _key?: string, _active?: boolean }
 
 const props = defineProps<{
 	token?: string
@@ -149,7 +149,13 @@ const listItems = computed<VirtualListItem[]>(() => {
 		return acc
 	}, [])
 
+	// Active conversation is shown once: in the first expanded section, otherwise in the first section
+	const hasActive = (section: typeof sections[number]) => section.conversations.some((conversation) => conversation.token === props.token)
+	const activeTagId = (sections.find((section) => !section.tag.collapsed && hasActive(section)) ?? sections.find(hasActive))?.tag.id
+
 	return sections.reduce<VirtualListItem[]>((acc, section, index, renderedSections) => {
+		const isActive = (conversation: Conversation) => section.tag.id === activeTagId && conversation.token === props.token
+
 		const header: TagHeaderItem = {
 			...section.tag,
 			_type: 'tag-header',
@@ -162,11 +168,11 @@ const listItems = computed<VirtualListItem[]>(() => {
 		if (section.tag.collapsed) {
 			// Show currently active conversation, conversations with call and unread conversations (according to user preference) under this tag
 			section.conversations = section.conversations.filter((conversation) => {
-				return conversation.token === props.token || hasCall(conversation) || isUnreadShownCollapsed(conversation)
+				return isActive(conversation) || hasCall(conversation) || isUnreadShownCollapsed(conversation)
 			})
 		}
 
-		acc.push(...section.conversations.map((conversation) => ({ ...conversation, _key: `${section.tag.id}:${conversation.token}` })))
+		acc.push(...section.conversations.map((conversation) => ({ ...conversation, _key: `${section.tag.id}:${conversation.token}`, _active: isActive(conversation) })))
 		return acc
 	}, [])
 })
@@ -333,12 +339,12 @@ function scrollToConversation(token: string) {
 
 /**
  * Get the indices (in the flattened virtual-list, i.e. tag-header- and
- * collapsed-section-aware) of conversations with unread mentions.
+ * collapsed-section-aware) of conversations with unread mentions or important unread messages.
  */
 function getUnreadMentionIndices(): number[] {
 	const indices: number[] = []
 	listItems.value.forEach((item, index) => {
-		if (!isTagHeader(item) && hasUnreadMentions(item)) {
+		if (!isTagHeader(item) && hasUnreadMentionsOrImportant(item)) {
 			indices.push(index)
 		}
 	})
@@ -380,6 +386,7 @@ defineExpose({
 				<ConversationItem
 					v-else
 					:item="item.data as Conversation"
+					:active="item.data._active"
 					:compact />
 			</template>
 		</ul>

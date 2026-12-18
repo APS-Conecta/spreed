@@ -86,7 +86,7 @@ class PageController extends Controller {
 	#[FrontpageRoute(verb: 'GET', url: '/call/{token}', requirements: [
 		'token' => '[a-z0-9]{4,30}',
 	], root: '')]
-	public function showCall(string $token, string $email = '', string $access = ''): Response {
+	public function showCall(string $token, string $email = '', #[SensitiveParameter] string $access = ''): Response {
 		// This is the entry point from the `/call/{token}` URL which is hardcoded in the server.
 		return $this->pageHandler($token, email: $email, accessToken: $access);
 	}
@@ -104,7 +104,7 @@ class PageController extends Controller {
 	#[FrontpageRoute(verb: 'POST', url: '/call/{token}', requirements: [
 		'token' => '[a-z0-9]{4,30}',
 	], root: '')]
-	public function authenticatePassword(string $token, string $password = ''): Response {
+	public function authenticatePassword(string $token, #[SensitiveParameter] string $password = ''): Response {
 		// This is the entry point from the `/call/{token}` URL which is hardcoded in the server.
 		return $this->pageHandler($token, password: $password);
 	}
@@ -151,6 +151,7 @@ class PageController extends Controller {
 	protected function pageHandler(
 		string $token = '',
 		string $callUser = '',
+		#[SensitiveParameter]
 		string $password = '',
 		string $email = '',
 		#[SensitiveParameter]
@@ -292,7 +293,7 @@ class PageController extends Controller {
 		if ($throttle) {
 			// Logged-in user tried to access a chat they can not access
 			$this->logger->debug('User "' . ($this->userId ?? 'ANONYMOUS') . '" throttled for accessing "' . $bruteForceToken . '"', ['app' => 'spreed-bfp']);
-			$response->throttle(['token' => $bruteForceToken, 'action' => 'talkRoomToken']);
+			$response->throttle(['token' => $bruteForceToken, 'action' => 'talkRoomToken', IThrottler::UNIQUE_ATTEMPT_IDENTIFIER => $bruteForceToken]);
 		}
 		return $response;
 	}
@@ -378,6 +379,7 @@ class PageController extends Controller {
 	 */
 	protected function guestEnterRoom(
 		string $token,
+		#[SensitiveParameter]
 		string $password,
 		string $email,
 		#[SensitiveParameter]
@@ -403,7 +405,7 @@ class PageController extends Controller {
 			$response = new RedirectResponse($this->url->linkToRoute('core.login.showLoginForm', [
 				'redirect_url' => $redirectUrl,
 			]));
-			$response->throttle(['token' => $token, 'action' => 'talkRoomToken']);
+			$response->throttle(['token' => $token, 'action' => 'talkRoomToken', IThrottler::UNIQUE_ATTEMPT_IDENTIFIER => $token]);
 			return $response;
 		}
 
@@ -501,7 +503,7 @@ class PageController extends Controller {
 			$response = new RedirectResponse($this->url->linkToRoute('core.login.showLoginForm', [
 				'redirect_url' => $redirectUrl,
 			]));
-			$response->throttle(['token' => $token, 'action' => 'talkRoomToken']);
+			$response->throttle(['token' => $token, 'action' => 'talkRoomToken', IThrottler::UNIQUE_ATTEMPT_IDENTIFIER => $token]);
 			return $response;
 		}
 

@@ -13,7 +13,6 @@ use OCA\Talk\Authenticator;
 use OCA\Talk\Config;
 use OCA\Talk\Exceptions\DialOutFailedException;
 use OCA\Talk\Exceptions\ParticipantNotFoundException;
-use OCA\Talk\Manager;
 use OCA\Talk\Middleware\Attribute\FederationSupported;
 use OCA\Talk\Middleware\Attribute\RequireCallEnabled;
 use OCA\Talk\Middleware\Attribute\RequireFederatedParticipant;
@@ -32,6 +31,7 @@ use OCA\Talk\Service\ConsentService;
 use OCA\Talk\Service\ParticipantService;
 use OCA\Talk\Service\RecordingService;
 use OCA\Talk\Service\RoomService;
+use OCA\Talk\Service\SessionService;
 use OCA\Talk\Service\SIPDialOutService;
 use OCP\AppFramework\Db\DoesNotExistException;
 use OCP\AppFramework\Http;
@@ -45,8 +45,8 @@ use OCP\AppFramework\Http\DataResponse;
 use OCP\AppFramework\Http\Response;
 use OCP\AppFramework\Services\IAppConfig;
 use OCP\AppFramework\Utility\ITimeFactory;
+use OCP\Config\IUserConfig;
 use OCP\EventDispatcher\IEventDispatcher;
-use OCP\IConfig;
 use OCP\IRequest;
 use OCP\IUserManager;
 use OCP\Log\Audit\CriticalActionPerformedEvent;
@@ -59,21 +59,39 @@ class CallController extends AEnvironmentAwareOCSController {
 	public function __construct(
 		string $appName,
 		IRequest $request,
-		private readonly Manager $manager,
 		private readonly ConsentService $consentService,
 		private readonly ParticipantService $participantService,
 		private readonly PhoneNumberMapper $phoneNumberMapper,
 		private readonly RoomService $roomService,
 		private readonly IUserManager $userManager,
 		private readonly ITimeFactory $timeFactory,
-		private readonly IConfig $serverConfig,
 		private readonly IAppConfig $appConfig,
+		private readonly IUserConfig $userConfig,
 		private readonly Config $talkConfig,
 		private readonly Authenticator $federationAuthenticator,
 		private readonly SIPDialOutService $dialOutService,
 		private readonly IEventDispatcher $dispatcher,
+		private readonly SessionService $sessionService,
 	) {
 		parent::__construct($appName, $request);
+	}
+
+	/**
+	 * Requests without a session (e.g. federation proxy or app password
+	 * clients) count as in the call when any session of the attendee is.
+	 */
+	private function isParticipantInCall(): bool {
+		$session = $this->participant->getSession();
+		if ($session !== null) {
+			return $session->getInCall() !== Participant::FLAG_DISCONNECTED;
+		}
+
+		foreach ($this->sessionService->getAllSessionsForAttendee($this->participant->getAttendee()) as $attendeeSession) {
+			if ($attendeeSession->getInCall() !== Participant::FLAG_DISCONNECTED) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	/**
@@ -205,7 +223,7 @@ class CallController extends AEnvironmentAwareOCSController {
 
 		$timezone = 'UTC';
 		if ($this->participant->getAttendee()->getActorType() === Attendee::ACTOR_USERS) {
-			$timezone = $this->serverConfig->getUserValue($this->participant->getAttendee()->getActorId(), 'core', 'timezone', 'UTC');
+			$timezone = $this->userConfig->getValueString($this->participant->getAttendee()->getActorId(), 'core', 'timezone', 'UTC');
 		}
 
 		try {
@@ -359,7 +377,7 @@ class CallController extends AEnvironmentAwareOCSController {
 		'apiVersion' => '(v4)',
 		'token' => '[a-z0-9]{4,30}',
 	])]
-	public function joinFederatedCall(string $sessionId, ?int $flags = null, bool $silent = false, bool $recordingConsent = false): DataResponse {
+	public function joinFederatedCall(#[\SensitiveParameter] string $sessionId, ?int $flags = null, bool $silent = false, bool $recordingConsent = false): DataResponse {
 		if (!$this->federationAuthenticator->isFederationRequest()) {
 			$response = new DataResponse(null, Http::STATUS_NOT_FOUND);
 			$response->throttle(['token' => $this->room->getToken(), 'action' => 'talkRoomToken']);
@@ -395,6 +413,7 @@ class CallController extends AEnvironmentAwareOCSController {
 	#[FederationSupported]
 	#[PublicPage]
 	#[RequireCallEnabled]
+	#[RequireModeratorOrNoLobby]
 	#[RequireParticipant]
 	#[RequirePermission(permission: RequirePermission::START_CALL)]
 	#[RequestHeader(name: 'x-nextcloud-federation', description: 'Set to 1 when the request is performed by another Nextcloud Server to indicate a federation request', indirect: true)]
@@ -413,7 +432,7 @@ class CallController extends AEnvironmentAwareOCSController {
 			return new DataResponse(['error' => 'in-call'], Http::STATUS_BAD_REQUEST);
 		}
 
-		if ($this->participant->getSession() && $this->participant->getSession()->getInCall() === Participant::FLAG_DISCONNECTED) {
+		if (!$this->isParticipantInCall()) {
 			return new DataResponse(['error' => 'in-call'], Http::STATUS_BAD_REQUEST);
 		}
 
@@ -441,6 +460,7 @@ class CallController extends AEnvironmentAwareOCSController {
 	 */
 	#[PublicPage]
 	#[RequireCallEnabled]
+	#[RequireModeratorOrNoLobby]
 	#[RequireParticipant]
 	#[RequirePermission(permission: RequirePermission::START_CALL)]
 	#[ApiRoute(verb: 'POST', url: '/api/{apiVersion}/call/{token}/dialout/{attendeeId}', requirements: [
@@ -456,15 +476,15 @@ class CallController extends AEnvironmentAwareOCSController {
 			return new DataResponse(null, Http::STATUS_BAD_REQUEST);
 		}
 
-		if ($this->participant->getSession() && $this->participant->getSession()->getInCall() === Participant::FLAG_DISCONNECTED) {
+		if (!$this->isParticipantInCall()) {
 			return new DataResponse(null, Http::STATUS_BAD_REQUEST);
 		}
 
 		$callerNumber = true;
-		if ($this->appConfig->getAppValueBool('sip_bridge_dialout_anonymous')) {
+		if ($this->appConfig->getAppValueBool(Config::SIP_BRIDGE_DIALOUT_ANONYMOUS)) {
 			$callerNumber = false;
-		} elseif ($this->appConfig->getAppValueString('sip_bridge_dialout_number') !== '') {
-			$callerNumber = $this->appConfig->getAppValueString('sip_bridge_dialout_number');
+		} elseif ($this->appConfig->getAppValueString(Config::SIP_BRIDGE_DIALOUT_NUMBER) !== '') {
+			$callerNumber = $this->appConfig->getAppValueString(Config::SIP_BRIDGE_DIALOUT_NUMBER);
 		}
 
 		// No elseif, so we have the fallback to sip_bridge_dialout_number when the caller is no user or doesn't have a number
@@ -561,7 +581,7 @@ class CallController extends AEnvironmentAwareOCSController {
 		'apiVersion' => '(v4)',
 		'token' => '[a-z0-9]{4,30}',
 	])]
-	public function updateFederatedCallFlags(string $sessionId, int $flags): DataResponse {
+	public function updateFederatedCallFlags(#[\SensitiveParameter] string $sessionId, int $flags): DataResponse {
 		if (!$this->federationAuthenticator->isFederationRequest()) {
 			$response = new DataResponse(null, Http::STATUS_NOT_FOUND);
 			$response->throttle(['token' => $this->room->getToken(), 'action' => 'talkRoomToken']);
@@ -649,7 +669,7 @@ class CallController extends AEnvironmentAwareOCSController {
 		'apiVersion' => '(v4)',
 		'token' => '[a-z0-9]{4,30}',
 	])]
-	public function leaveFederatedCall(string $sessionId): DataResponse {
+	public function leaveFederatedCall(#[\SensitiveParameter] string $sessionId): DataResponse {
 		if (!$this->federationAuthenticator->isFederationRequest()) {
 			$response = new DataResponse(null, Http::STATUS_NOT_FOUND);
 			$response->throttle(['token' => $this->room->getToken(), 'action' => 'talkRoomToken']);

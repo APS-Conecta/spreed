@@ -37,6 +37,7 @@ use OCP\AppFramework\Http\Attribute\PublicPage;
 use OCP\AppFramework\Http\Attribute\RequestHeader;
 use OCP\AppFramework\Http\DataResponse;
 use OCP\AppFramework\OCSController;
+use OCP\AppFramework\Services\IAppConfig;
 use OCP\AppFramework\Utility\ITimeFactory;
 use OCP\DB\Exception;
 use OCP\EventDispatcher\IEventDispatcher;
@@ -46,6 +47,7 @@ use OCP\ISession;
 use OCP\IUser;
 use OCP\IUserManager;
 use Psr\Log\LoggerInterface;
+use SensitiveParameter;
 
 /**
  * @psalm-import-type TalkSignalingFederationSettings from ResponseDefinitions
@@ -59,6 +61,7 @@ class SignalingController extends OCSController {
 		string $appName,
 		IRequest $request,
 		private readonly Config $talkConfig,
+		private readonly IAppConfig $appConfig,
 		private readonly \OCA\Talk\Signaling\Manager $signalingManager,
 		private readonly ISession $serverSession,
 		private readonly TalkSession $session,
@@ -118,7 +121,7 @@ class SignalingController extends OCSController {
 	private function validateSIPBridgeRequest(string $data): bool {
 		$random = $this->request->getHeader('talk-sipbridge-random');
 		$checksum = $this->request->getHeader('talk-sipbridge-checksum');
-		$secret = $this->talkConfig->getSIPSharedSecret();
+		$secret = $this->appConfig->getAppValueString(Config::SIP_BRIDGE_SHARED_SECRET);
 		try {
 			return $this->checksumVerificationService->validateRequest($random, $checksum, $secret, $data);
 		} catch (UnauthorizedException) {
@@ -256,6 +259,13 @@ class SignalingController extends OCSController {
 			];
 		}
 
+		$remoteSettings = $this->getRemoteSignalingSettings($room);
+		if ($remoteSettings !== null) {
+			// Federated calls use the Janus of the hosting server, which might
+			// only be reachable through the TURN servers of the hosting server.
+			$turn = array_merge($remoteSettings['turnservers'] ?? [], $turn);
+		}
+
 		$signalingMode = $this->talkConfig->getSignalingMode();
 		$signalingServers = $this->talkConfig->getSignalingServers();
 		$signaling = $signalingServers[0]['server'] ?? '';
@@ -265,10 +275,10 @@ class SignalingController extends OCSController {
 			'userId' => $this->userId,
 			'hideWarning' => $signaling !== '' || $this->talkConfig->getHideSignalingWarning(),
 			'server' => $signaling,
-			'federation' => $this->getFederationSettings($room),
+			'federation' => $this->getFederationSettings($room, $remoteSettings),
 			'stunservers' => $stun,
 			'turnservers' => $turn,
-			'sipDialinInfo' => $this->talkConfig->isSIPConfigured() ? $this->talkConfig->getDialInInfo() : '',
+			'sipDialinInfo' => $this->talkConfig->isSIPConfigured() ? $this->appConfig->getAppValueString(Config::SIP_BRIDGE_DIALIN_INFO) : '',
 		];
 
 		if ($signalingMode !== Config::SIGNALING_INTERNAL) {
@@ -343,9 +353,9 @@ class SignalingController extends OCSController {
 	}
 
 	/**
-	 * @psalm-return ?TalkSignalingFederationSettings
+	 * @psalm-return ?TalkSignalingSettings
 	 */
-	private function getFederationSettings(?Room $room): ?array {
+	private function getRemoteSignalingSettings(?Room $room): ?array {
 		if ($room === null || !$room->isFederatedConversation()) {
 			return null;
 		}
@@ -364,14 +374,30 @@ class SignalingController extends OCSController {
 			return null;
 		}
 
-		/** @var TalkSignalingSettings $data */
-		$data = $response->getData();
+		/** @var TalkSignalingSettings */
+		return $response->getData();
+	}
+
+	/**
+	 * @psalm-param ?TalkSignalingSettings $data
+	 * @psalm-return ?TalkSignalingFederationSettings
+	 */
+	private function getFederationSettings(?Room $room, ?array $data): ?array {
+		if ($room === null || $data === null) {
+			return null;
+		}
 
 		return [
 			'server' => $data['server'],
 			'nextcloudServer' => $room->getRemoteServer(),
+			'joinAuthParams' => [
+				'token' => $this->talkConfig->getFederationSignalingAuthTicket(
+					$data['server'],
+					$room->getRemoteServer(),
+				),
+			],
 			'helloAuthParams' => [
-				'token' => $data['helloAuthParams']['2.0']['token'],
+				'token' => $data['helloAuthParams']['2.0']['token'] ?? '',
 			],
 			'roomId' => $room->getRemoteToken(),
 		];
@@ -454,6 +480,10 @@ class SignalingController extends OCSController {
 							break;
 						}
 					} elseif ($decodedMessage['type'] === 'offer' || $decodedMessage['type'] === 'answer') {
+						if (!in_array($decodedMessage['roomType'] ?? null, ['video', 'screen'], true)
+								|| !is_string($decodedMessage['payload']['sdp'] ?? null)) {
+							break;
+						}
 						if (!($participant->getPermissions() & Attendee::PERMISSIONS_PUBLISH_AUDIO) && $decodedMessage['roomType'] === 'video'
 								&& $this->isTryingToPublishMedia($decodedMessage['payload']['sdp'], 'audio')) {
 							break;
@@ -767,7 +797,7 @@ class SignalingController extends OCSController {
 	/**
 	 * @return DataResponse<Http::STATUS_OK, array{type: string, error?: array{code: string, message: string}, auth?: array{version: string, userid?: string, user?: array<string, mixed>}}, array{}>
 	 */
-	private function backendAuth(array $auth): DataResponse {
+	private function backendAuth(#[SensitiveParameter] array $auth): DataResponse {
 		$params = $auth['params'];
 		$userId = $params['userid'];
 		if (!$this->talkConfig->validateSignalingTicket($userId, $params['ticket'])) {

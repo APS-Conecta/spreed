@@ -169,7 +169,7 @@ class FilesIntegrationController extends OCSController {
 		'apiVersion' => '(v1)',
 		'shareToken' => '.+',
 	])]
-	public function getRoomByShareToken(string $shareToken): DataResponse {
+	public function getRoomByShareToken(#[\SensitiveParameter] string $shareToken): DataResponse {
 		if (!$this->appConfig->getAppValueBool(Config::CONVERSATIONS_FILES)
 			|| !$this->appConfig->getAppValueBool(Config::CONVERSATIONS_FILES_PUBLIC_SHARES)) {
 			return new DataResponse(null, Http::STATUS_BAD_REQUEST);
@@ -178,8 +178,8 @@ class FilesIntegrationController extends OCSController {
 		try {
 			$share = $this->shareManager->getShareByToken($shareToken);
 			if ($share->getPassword() !== null) {
-				$shareId = $this->session->get('public_link_authenticated');
-				if ($share->getId() !== $shareId) {
+				$shareIds = $this->session->get('public_link_authenticated');
+				if (!is_array($shareIds) || !in_array($share->getId(), $shareIds, true)) {
 					throw new ShareNotFound();
 				}
 			}

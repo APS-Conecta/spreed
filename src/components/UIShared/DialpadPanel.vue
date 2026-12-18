@@ -8,11 +8,11 @@
 		id="dial-popover"
 		ref="popover"
 		popoverBaseClass="dial-popover"
-		:container="container"
+		:container
 		@show="prefillCode">
 		<template #trigger>
 			<NcButton
-				:disabled="disabled"
+				:disabled
 				:aria-label="t('spreed', 'Open dialpad')"
 				:title="t('spreed', 'Open dialpad')">
 				<template #icon>
@@ -31,7 +31,7 @@
 				ref="regionSelect"
 				v-model="region"
 				class="dial-panel__select"
-				:options="options"
+				:options
 				:appendToBody="false"
 				:clearable="false"
 				:aria-label-combobox="t('spreed', 'Select a region')"
@@ -79,7 +79,7 @@ import NcPopover from '@nextcloud/vue/components/NcPopover'
 import NcSelect from '@nextcloud/vue/components/NcSelect'
 import IconBackspaceOutline from 'vue-material-design-icons/BackspaceOutline.vue'
 import IconDialpad from 'vue-material-design-icons/Dialpad.vue'
-import { regionCodes } from '../../regionCodes.js'
+import { regionCodes } from '../../utils/regionCodes.js'
 
 const allowedKeys = /^[0-9+\-()*#\s]+$/
 

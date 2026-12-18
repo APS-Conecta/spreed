@@ -47,6 +47,8 @@ class SelectHelper {
 			$alias . 'transcription_language',
 			$alias . 'last_pinned_id',
 			$alias . 'attributes',
+			$alias . 'guests_folder_id',
+			$alias . 'guests_folder_owner',
 		])->selectAlias($alias . 'id', 'r_id');
 	}
 
@@ -114,6 +116,7 @@ class SelectHelper {
 			$alias . 'has_unread_thread_directs',
 			$alias . 'hidden_pinned_id',
 			$alias . 'has_scheduled_messages',
+			$alias . 'mute_until',
 		])->selectAlias($alias . 'id', 'a_id');
 	}
 

@@ -17,12 +17,14 @@ use OCA\Talk\Config;
 use OCA\Talk\Exceptions\ParticipantNotFoundException;
 use OCA\Talk\Exceptions\RecordingNotFoundException;
 use OCA\Talk\Manager;
+use OCA\Talk\Model\Attendee;
 use OCA\Talk\Participant;
 use OCA\Talk\Recording\BackendNotifier;
 use OCA\Talk\Room;
 use OCA\Talk\Settings\UserPreference;
 use OCP\AppFramework\Services\IAppConfig;
 use OCP\AppFramework\Utility\ITimeFactory;
+use OCP\Config\IUserConfig;
 use OCP\Constants;
 use OCP\EventDispatcher\IEventDispatcher;
 use OCP\Files\File;
@@ -31,7 +33,6 @@ use OCP\Files\IMimeTypeDetector;
 use OCP\Files\IRootFolder;
 use OCP\Files\NotFoundException;
 use OCP\Files\NotPermittedException;
-use OCP\IConfig;
 use OCP\IUserManager;
 use OCP\L10N\IFactory;
 use OCP\Log\Audit\CriticalActionPerformedEvent;
@@ -44,6 +45,7 @@ use OCP\Share\IManager as ShareManager;
 use OCP\Share\IShare;
 use OCP\SystemTag\ISystemTagObjectMapper;
 use OCP\TaskProcessing\Exception\Exception;
+use OCP\TaskProcessing\Exception\NotFoundException as TaskNotFoundException;
 use OCP\TaskProcessing\IManager as ITaskProcessingManager;
 use OCP\TaskProcessing\Task;
 use OCP\TaskProcessing\TaskTypes\AudioToText;
@@ -57,6 +59,7 @@ class RecordingService {
 
 	public const APPCONFIG_PREFIX = 'recording/';
 	public const APPCONFIG_UPLOAD_PREFIX = 'recupload/';
+	public const RETRY_SUFFIX = '/retry';
 
 	public const DEFAULT_ALLOWED_RECORDING_FORMATS = [
 		'audio/ogg' => ['ogg'],
@@ -83,8 +86,8 @@ class RecordingService {
 		private readonly Manager $roomManager,
 		private readonly ITimeFactory $timeFactory,
 		private readonly Config $config,
-		private readonly IConfig $serverConfig,
 		private readonly IAppConfig $appConfig,
+		private readonly IUserConfig $userConfig,
 		private readonly RoomService $roomService,
 		private readonly ShareManager $shareManager,
 		private readonly ChatManager $chatManager,
@@ -496,6 +499,18 @@ class RecordingService {
 		// use TextToText to keep the full transcript as a context
 		$taskType = TextToText::ID;
 		$summaryPrompt = $this->appConfig->getAppValueString(Config::CALL_RECORDING_SUMMARY_PROMPT);
+		// The start of the recorded call is unknown, so list everyone who joined a call in the 6 hours before the upload and can speak
+		$speakers = array_filter(
+			$this->participantService->getParticipantsJoinedCurrentCall($room, $recording->getMTime() - 6 * 3600),
+			static fn (Participant $p): bool => (bool)($p->getPermissions() & Attendee::PERMISSIONS_PUBLISH_AUDIO),
+		);
+		$displayNames = array_unique(array_filter(array_map(
+			static fn (Participant $p): string => $p->getAttendee()->getDisplayName(),
+			$speakers,
+		)));
+		if (!empty($displayNames)) {
+			$summaryPrompt .= "\n\nPossible speakers in the transcript: " . implode(', ', $displayNames) . "\n";
+		}
 		$input = $summaryPrompt . "\n" . $output;
 
 		$supportedTaskTypeIds = $this->taskProcessingManager->getAvailableTaskTypeIds();
@@ -549,7 +564,74 @@ class RecordingService {
 		$this->notificationManager->notify($notification);
 	}
 
-	public function notifyAboutFailedTranscript(string $owner, string $roomToken, int $recordingFileId, string $aiType): void {
+	/**
+	 * Reschedule a failed transcription or summary task once,
+	 * in case the failure was temporary
+	 *
+	 * @return bool Whether the retry was scheduled
+	 */
+	public function retryTask(Task $task): bool {
+		$customId = (string)$task->getCustomId();
+		if (!str_ends_with($customId, self::RETRY_SUFFIX)) {
+			$customId .= self::RETRY_SUFFIX;
+		}
+
+		$retry = new Task(
+			$task->getTaskTypeId(),
+			$task->getInput(),
+			$task->getAppId(),
+			$task->getUserId(),
+			$customId,
+		);
+
+		try {
+			$this->taskProcessingManager->scheduleTask($retry);
+			$this->logger->debug('Rescheduled failed call recording task ' . $task->getCustomId());
+			return true;
+		} catch (Exception $e) {
+			$this->logger->error('An error occurred while trying to reschedule the call recording task', ['exception' => $e]);
+			return false;
+		}
+	}
+
+	/**
+	 * Manually retry a failed transcription or summary task of the participant
+	 *
+	 * @throws InvalidArgumentException
+	 */
+	public function retryFailedTask(Room $room, Participant $participant, int $taskId, int $timestamp): void {
+		try {
+			$task = $this->taskProcessingManager->getTask($taskId);
+		} catch (TaskNotFoundException|Exception) {
+			throw new InvalidArgumentException('task');
+		}
+
+		$customId = (string)$task->getCustomId();
+		if (str_ends_with($customId, self::RETRY_SUFFIX)) {
+			$customId = substr($customId, 0, -strlen(self::RETRY_SUFFIX));
+		}
+		if ($customId === 'call/transcription/' . $room->getToken()) {
+			$subject = 'transcript_failed';
+		} elseif (str_starts_with($customId, 'call/summary/' . $room->getToken() . '/')) {
+			$subject = 'summary_failed';
+		} else {
+			throw new InvalidArgumentException('task');
+		}
+
+		if ($task->getAppId() !== Application::APP_ID
+			|| $task->getUserId() !== $participant->getAttendee()->getActorId()
+			|| $task->getStatus() !== Task::STATUS_FAILED) {
+			throw new InvalidArgumentException('task');
+		}
+
+		if (!$this->retryTask($task)) {
+			throw new InvalidArgumentException('schedule');
+		}
+
+		$this->notificationDismiss($room, $participant, $timestamp, $subject);
+	}
+
+	public function notifyAboutFailedTranscript(string $owner, string $roomToken, int $recordingFileId, string $aiType, int $taskId): void {
 		$userFolder = $this->rootFolder->getUserFolder($owner);
 		$recordingNodes = $userFolder->getById($recordingFileId);
 
@@ -588,6 +670,7 @@ class RecordingService {
 			->setUser($attendee->getActorId())
 			->setSubject($aiType === 'transcript' ? 'transcript_failed' : 'summary_failed', [
 				'objectId' => $recording->getId(),
+				'taskId' => $taskId,
 			]);
 		$this->notificationManager->notify($notification);
 	}
@@ -676,7 +759,7 @@ class RecordingService {
 					'userId' => $owner,
 				]);
 
-				$this->serverConfig->setUserValue($owner, 'spreed', UserPreference::ATTACHMENT_FOLDER, '/');
+				$this->userConfig->setValueString($owner, Application::APP_ID, UserPreference::ATTACHMENT_FOLDER, '/');
 			}
 		} catch (NotFoundException) {
 			/** @var Folder */

@@ -6,7 +6,8 @@
 import { encodePath } from '@nextcloud/paths'
 import { generateRemoteUrl, getBaseUrl, imagePath } from '@nextcloud/router'
 import { getUploader } from '@nextcloud/upload'
-import { mount } from '@vue/test-utils'
+import { canView, getViewer } from '@nextcloud/viewer'
+import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import NcButton from '@nextcloud/vue/components/NcButton'
@@ -41,6 +42,13 @@ describe('FilePreview.vue', () => {
 		oldPixelRatio = window.devicePixelRatio
 
 		actorStore.userId = 'current-user-id'
+
+		canView.mockReturnValue(false)
+		getUploader.mockReset()
+		getViewer.mockReturnValue({
+			open: vi.fn().mockResolvedValue({ addEventListener: vi.fn() }),
+			close: vi.fn(),
+		})
 
 		props = {
 			token: 'TOKEN',
@@ -102,7 +110,7 @@ describe('FilePreview.vue', () => {
 			expect(imageUrl.searchParams.get('fileId')).toBe('123')
 			expect(imageUrl.searchParams.get('x')).toBe('-1')
 			expect(imageUrl.searchParams.get('y')).toBe('384')
-			expect(imageUrl.searchParams.get('a')).toBe('1')
+			expect(imageUrl.searchParams.get('a')).toBe('true')
 
 			expect(wrapper.find('.loading').exists()).toBe(false)
 		})
@@ -121,7 +129,7 @@ describe('FilePreview.vue', () => {
 			expect(imageUrl.searchParams.has('fileId')).toBe(false)
 			expect(imageUrl.searchParams.get('x')).toBe('-1')
 			expect(imageUrl.searchParams.get('y')).toBe('384')
-			expect(imageUrl.searchParams.get('a')).toBe('1')
+			expect(imageUrl.searchParams.get('a')).toBe('true')
 
 			expect(wrapper.find('.loading').exists()).toBe(false)
 		})
@@ -195,6 +203,49 @@ describe('FilePreview.vue', () => {
 				const progressEl = wrapper.findComponent(NcProgressBar)
 				expect(progressEl.exists()).toBe(true)
 				expect(progressEl.props('value')).toBe(85)
+			})
+
+			test('renders progress bar while a guest uploads through an upload link', async () => {
+				actorStore.userId = null
+				// The upload link is set after the temporary message is mounted
+				uploadStore.uploads[1000] = {
+					files: {
+						'index-1': {
+							file: {
+								id: 'temp-123',
+								index: 'index-1',
+								uploadId: 1000,
+								localUrl: 'blob:XYZ',
+							},
+							sharePath: 'temporary-name',
+							status: 'uploading',
+							uploadProgress: 40,
+							temporaryMessage: {},
+							totalSize: 0,
+						},
+					},
+				}
+
+				getUploader.mockImplementation(() => {
+					throw new Error('User is not logged in')
+				})
+				const consoleError = vi.spyOn(console, 'error')
+
+				props.file.id = 'temp-123'
+				props.file.index = 'index-1'
+				props.file.uploadId = 1000
+				props.file.localUrl = 'blob:XYZ'
+
+				const wrapper = mountFilePreview()
+				uploadStore.uploads[1000].uploadLink = { uploadToken: 'linktoken', uploadPassword: 'password', fileNames: ['test.jpg'] }
+
+				await wrapper.find('img').trigger('load')
+
+				expect(getUploader).not.toHaveBeenCalled()
+				expect(consoleError).not.toHaveBeenCalled()
+				const progressEl = wrapper.findComponent(NcProgressBar)
+				expect(progressEl.exists()).toBe(true)
+				expect(progressEl.props('value')).toBe(40)
 			})
 		})
 
@@ -360,27 +411,8 @@ describe('FilePreview.vue', () => {
 		})
 
 		describe('triggering viewer', () => {
-			let oldViewer
-
-			beforeEach(() => {
-				oldViewer = OCA.Viewer
-			})
-			afterEach(() => {
-				if (oldViewer) {
-					OCA.Viewer = oldViewer
-				} else {
-					delete OCA.Viewer
-				}
-			})
-
 			test('opens viewer when clicking if viewer available', async () => {
-				OCA.Viewer = {
-					open: vi.fn(),
-					availableHandlers: [{
-						mimes: ['image/png', 'image/jpeg'],
-					}],
-					mimetypes: ['image/png', 'image/jpeg'],
-				}
+				canView.mockReturnValue(true)
 
 				const wrapper = mountFilePreview()
 
@@ -388,27 +420,47 @@ describe('FilePreview.vue', () => {
 
 				await wrapper.find('a').trigger('click')
 
-				expect(OCA.Viewer.open).toHaveBeenCalledWith(expect.objectContaining({
-					list: [{
+				expect(getViewer().open).toHaveBeenCalledWith(
+					[expect.objectContaining({
+						source: generateRemoteUrl('dav/files/current-user-id') + '/path/to/test.jpg',
+						root: '/files/current-user-id',
 						basename: 'test.jpg',
-						etag: '1872ade88f3013edeb33decd74a4f947',
-						fileid: 123,
-						filename: '/path/to/test.jpg',
-						hasPreview: true,
 						mime: 'image/jpeg',
-						permissions: 'CKGWD',
-					}],
-					path: '/path/to/test.jpg',
-				}))
+						attributes: expect.objectContaining({
+							etag: '1872ade88f3013edeb33decd74a4f947',
+							hasPreview: true,
+						}),
+					})],
+					expect.objectContaining({ basename: 'test.jpg' }),
+					expect.any(Object),
+				)
+			})
+
+			test('opens viewer with public share source for guests', async () => {
+				canView.mockReturnValue(true)
+				props.file.link = 'https://localhost/nc-webroot/s/xtokenx?path=%2FMedia'
+				props.file.path = '/Media/test.jpg'
+				actorStore.userId = null
+
+				const wrapper = mountFilePreview()
+
+				await wrapper.find('img').trigger('load')
+
+				await wrapper.find('a').trigger('click')
+
+				expect(getViewer().open).toHaveBeenCalledWith(
+					[expect.objectContaining({
+						source: getBaseUrl() + '/public.php/dav/files/xtokenx/Media/test.jpg',
+						root: '/',
+						basename: 'test.jpg',
+					})],
+					expect.objectContaining({ basename: 'test.jpg' }),
+					expect.any(Object),
+				)
 			})
 
 			test('does not open viewer when clicking if no mime handler available', async () => {
-				OCA.Viewer = {
-					open: vi.fn(),
-					availableHandlers: [{
-						mimes: ['image/png'],
-					}],
-				}
+				canView.mockReturnValue(false)
 
 				const wrapper = mountFilePreview()
 
@@ -416,11 +468,40 @@ describe('FilePreview.vue', () => {
 
 				await wrapper.find('a').trigger('click')
 
-				expect(OCA.Viewer.open).not.toHaveBeenCalled()
+				expect(getViewer().open).not.toHaveBeenCalled()
+			})
+
+			test.each([
+				['own storage', 'current-user-id', undefined, true],
+				['upload link', 'current-user-id', { uploadToken: 'linktoken', uploadPassword: 'password', fileNames: ['test.jpg'] }, false],
+				['upload link as guest', null, undefined, false],
+			])('offers the viewer for a temporary upload through %s', (_, userId, uploadLink, expected) => {
+				canView.mockReturnValue(true)
+				actorStore.userId = userId
+				const consoleError = vi.spyOn(console, 'error')
+				uploadStore.uploads[1000] = {
+					uploadLink,
+					files: {
+						'index-1': {
+							file: { id: 'temp-123', index: 'index-1', uploadId: 1000 },
+							status: 'uploading',
+							temporaryMessage: {},
+						},
+					},
+				}
+				props.file.id = 'temp-123'
+				props.file.index = 'index-1'
+				props.file.uploadId = 1000
+				props.file.localUrl = 'blob:test.jpg'
+
+				const wrapper = mountFilePreview()
+
+				expect(wrapper.classes('file-preview--viewer-available')).toBe(expected)
+				expect(consoleError).not.toHaveBeenCalled()
 			})
 
 			test('does not open viewer when clicking if viewer is not available', async () => {
-				delete OCA.Viewer
+				canView.mockReturnValue(false)
 				const wrapper = mountFilePreview()
 
 				await wrapper.find('img').trigger('load')
@@ -436,13 +517,7 @@ describe('FilePreview.vue', () => {
 					props.file.path = 'path/to/test.mp4'
 
 					// viewer needs to be available
-					OCA.Viewer = {
-						open: vi.fn(),
-						availableHandlers: [{
-							mimes: ['video/mp4', 'image/jpeg', 'image/png', 'image/gif'],
-						}],
-						mimetypes: ['video/mp4', 'image/jpeg', 'image/png', 'image/gif'],
-					}
+					canView.mockReturnValue(true)
 				})
 
 				/**
@@ -495,7 +570,7 @@ describe('FilePreview.vue', () => {
 				})
 
 				test('does not render play icon if viewer not available', async () => {
-					delete OCA.Viewer
+					canView.mockReturnValue(false)
 					await testPlayButtonVisible(false)
 				})
 
@@ -514,6 +589,7 @@ describe('FilePreview.vue', () => {
 		beforeEach(() => {
 			props.isUploadEditor = true
 		})
+
 		test('emits event when clicking remove button when inside upload editor', async () => {
 			const wrapper = mountFilePreview()
 
@@ -522,6 +598,65 @@ describe('FilePreview.vue', () => {
 			expect(wrapper.element.tagName).toBe('DIV')
 			await wrapper.findComponent(NcButton).trigger('click')
 			expect(wrapper.emitted().removeFile).toStrictEqual([['123']])
+		})
+
+		test('does not remove the file when clicking the preview', async () => {
+			const wrapper = mountFilePreview()
+
+			await wrapper.find('img').trigger('load')
+			await wrapper.trigger('click')
+			await wrapper.trigger('keydown.enter')
+
+			expect(wrapper.emitted().removeFile).toBeUndefined()
+		})
+
+		test('opens the staged files in the Viewer when clicking the preview', async () => {
+			const stagedFile = new File(['content'], 'test.jpg', { type: 'image/jpeg' })
+			props.file.uploadId = 'upload-id'
+			props.referenceId = 'reference-id'
+			canView.mockReturnValue(true)
+			window.URL.createObjectURL.mockReturnValue('blob:https://localhost/staged')
+			vi.spyOn(uploadStore, 'getInitialisedUploads').mockReturnValue([
+				['0', { file: stagedFile, status: 'initialised', temporaryMessage: { referenceId: 'reference-id' } }],
+			])
+
+			const wrapper = mountFilePreview()
+
+			await wrapper.find('img').trigger('load')
+			await wrapper.trigger('click')
+
+			expect(uploadStore.getInitialisedUploads).toHaveBeenCalledWith('upload-id')
+			const [nodes, node] = getViewer().open.mock.calls[0]
+			expect(nodes).toHaveLength(1)
+			expect(node).toBe(nodes[0])
+			expect(node.displayname).toBe('test.jpg')
+			expect(node.source).toBe('blob:https://localhost/staged')
+		})
+
+		test('revokes on close only the object URLs it created', async () => {
+			props.file.uploadId = 'upload-id'
+			props.referenceId = 'reference-id'
+			canView.mockReturnValue(true)
+			window.URL.createObjectURL.mockReturnValue('blob:https://localhost/created')
+			vi.spyOn(uploadStore, 'getLocalUrl').mockImplementation((referenceId) => {
+				return referenceId === 'reference-id' ? 'blob:https://localhost/store' : undefined
+			})
+			vi.spyOn(uploadStore, 'getInitialisedUploads').mockReturnValue([
+				['0', { file: new File(['a'], 'a.jpg', { type: 'image/jpeg' }), status: 'initialised', temporaryMessage: { referenceId: 'reference-id' } }],
+				['1', { file: new File(['b'], 'b.jpg', { type: 'image/jpeg' }), status: 'initialised', temporaryMessage: { referenceId: 'other-reference-id' } }],
+			])
+
+			const wrapper = mountFilePreview()
+			await wrapper.trigger('click')
+			await flushPromises()
+
+			const session = await getViewer().open.mock.results[0].value
+			const [event, onClose] = session.addEventListener.mock.calls[0]
+			expect(event).toBe('close')
+			onClose()
+
+			expect(window.URL.revokeObjectURL).toHaveBeenCalledTimes(1)
+			expect(window.URL.revokeObjectURL).toHaveBeenCalledWith('blob:https://localhost/created')
 		})
 	})
 })

@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<files psalm-version="6.16.1@f1f5de594dc76faf8784e02d3dc4716c91c6f6ac">
+<files psalm-version="7.23.0@c966ac090b283e6650535cb0029ad62ece4535bb">
   <file src="lib/AppInfo/Application.php">
     <UndefinedClass>
       <code><![CDATA[BeforeTemplateRenderedEvent]]></code>
@@ -7,11 +7,6 @@
       <code><![CDATA[CircleEditedEvent]]></code>
       <code><![CDATA[EditingCircleEvent]]></code>
     </UndefinedClass>
-  </file>
-  <file src="lib/Authenticator.php">
-    <NoInterfaceProperties>
-      <code><![CDATA[$this->request->server]]></code>
-    </NoInterfaceProperties>
   </file>
   <file src="lib/Capabilities.php">
     <DeprecatedInterface>
@@ -84,6 +79,11 @@
       <code><![CDATA[NotSquareException]]></code>
     </UndefinedClass>
   </file>
+  <file src="lib/Federation/CloudFederationProviderTalk.php">
+    <InvalidArgument>
+      <code><![CDATA[$notification['messageData']]]></code>
+    </InvalidArgument>
+  </file>
   <file src="lib/Files/Util.php">
     <InvalidArgument>
       <code><![CDATA[$fileId]]></code>
@@ -116,26 +116,6 @@
     <DeprecatedMethod>
       <code><![CDATA[getDatabasePlatform]]></code>
     </DeprecatedMethod>
-  </file>
-  <file src="lib/Model/Poll.php">
-    <LessSpecificReturnStatement>
-      <code><![CDATA[[
-			'id' => $this->getId(),
-			// The room id is not needed on the API level but only internally for optimising database queries
-			// 'roomId' => $this->getRoomId(),
-			'question' => $this->getQuestion(),
-			'options' => json_decode($this->getOptions(), true, 512, JSON_THROW_ON_ERROR),
-			'actorType' => $this->getActorType(),
-			'actorId' => $this->getActorId(),
-			'actorDisplayName' => $this->getDisplayName(),
-			'status' => $this->getStatus(),
-			'resultMode' => $this->getResultMode(),
-			'maxVotes' => $this->getMaxVotes(),
-		]]]></code>
-    </LessSpecificReturnStatement>
-    <MoreSpecificReturnType>
-      <code><![CDATA[TalkPollDraft]]></code>
-    </MoreSpecificReturnType>
   </file>
   <file src="lib/Notification/Notifier.php">
     <DeprecatedConstant>

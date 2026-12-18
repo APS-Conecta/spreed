@@ -29,7 +29,6 @@ use OCP\DB\Exception;
 use OCP\DB\QueryBuilder\IQueryBuilder;
 use OCP\EventDispatcher\IEventDispatcher;
 use OCP\ICache;
-use OCP\IConfig;
 use OCP\IDBConnection;
 use OCP\IGroupManager;
 use OCP\IL10N;
@@ -42,7 +41,6 @@ use SensitiveParameter;
 class Manager {
 	public function __construct(
 		private readonly IDBConnection $db,
-		private readonly IConfig $config,
 		private readonly Config $talkConfig,
 		private readonly IAppConfig $appConfig,
 		private readonly IAppManager $appManager,
@@ -119,6 +117,8 @@ class Manager {
 			'transcription_language' => '',
 			'last_pinned_id' => 0,
 			'attributes' => 0,
+			'guests_folder_id' => 0,
+			'guests_folder_owner' => '',
 		], $data));
 	}
 
@@ -186,6 +186,8 @@ class Manager {
 			(string)$row['transcription_language'],
 			(int)$row['last_pinned_id'],
 			(int)$row['attributes'],
+			(int)$row['guests_folder_id'],
+			(string)$row['guests_folder_owner'],
 		);
 	}
 
@@ -324,7 +326,11 @@ class Manager {
 			->andWhere($query->expr()->lte('r.last_activity', $query->createNamedParameter($inactiveSince, IQueryBuilder::PARAM_DATETIME_MUTABLE)))
 			->andWhere($query->expr()->neq('r.read_only', $query->createNamedParameter(Room::READ_ONLY, IQueryBuilder::PARAM_INT)))
 			->andWhere($query->expr()->in('r.type', $query->createNamedParameter([Room::TYPE_PUBLIC, Room::TYPE_GROUP], IQueryBuilder::PARAM_INT_ARRAY)))
-			->andWhere($query->expr()->emptyString('remoteServer'))
+			->andWhere($query->expr()->isNull('r.remote_server'))
+			->andWhere($query->expr()->orX(
+				$query->expr()->isNull('r.object_type'),
+				$query->expr()->neq('r.object_type', $query->createNamedParameter(Room::OBJECT_TYPE_MATRIX)),
+			))
 			->orderBy('r.id', 'ASC');
 		$result = $query->executeQuery();
 
@@ -343,7 +349,7 @@ class Manager {
 	 * @param bool $includeLastMessage
 	 * @return Room[]
 	 */
-	public function getRoomsForUser(string $userId, array $sessionIds = [], bool $includeLastMessage = false): array {
+	public function getRoomsForUser(string $userId, #[SensitiveParameter] array $sessionIds = [], bool $includeLastMessage = false): array {
 		return $this->getRoomsForActor(Attendee::ACTOR_USERS, $userId, $sessionIds, $includeLastMessage);
 	}
 
@@ -354,7 +360,7 @@ class Manager {
 	 * @param bool $includeLastMessage
 	 * @return Room[]
 	 */
-	public function getRoomsForActor(string $actorType, string $actorId, array $sessionIds = [], bool $includeLastMessage = false, array $tokens = []): array {
+	public function getRoomsForActor(string $actorType, string $actorId, #[SensitiveParameter] array $sessionIds = [], bool $includeLastMessage = false, array $tokens = []): array {
 		$query = $this->db->getQueryBuilder();
 		$helper = new SelectHelper();
 		$helper->selectRoomsTable($query);
@@ -676,7 +682,7 @@ class Manager {
 	 * @return Room
 	 * @throws RoomNotFoundException
 	 */
-	public function getRoomForUserByToken(string $token, ?string $userId, ?string $sessionId = null, bool $includeLastMessage = false, bool $isSIPBridgeRequest = false): Room {
+	public function getRoomForUserByToken(string $token, ?string $userId, #[SensitiveParameter] ?string $sessionId = null, bool $includeLastMessage = false, bool $isSIPBridgeRequest = false): Room {
 		$query = $this->db->getQueryBuilder();
 		$helper = new SelectHelper();
 		$helper->selectRoomsTable($query);
@@ -775,7 +781,7 @@ class Manager {
 	/**
 	 * @throws RoomNotFoundException
 	 */
-	public function getRoomByActor(string $token, string $actorType, string $actorId, ?string $sessionId = null, ?string $serverUrl = null): Room {
+	public function getRoomByActor(string $token, string $actorType, string $actorId, #[SensitiveParameter] ?string $sessionId = null, ?string $serverUrl = null): Room {
 		$query = $this->db->getQueryBuilder();
 		$helper = new SelectHelper();
 		$helper->selectRoomsTable($query);
@@ -841,6 +847,7 @@ class Manager {
 		string $actorId,
 		#[SensitiveParameter]
 		string $remoteAccess,
+		#[SensitiveParameter]
 		?string $sessionId = null,
 	): Room {
 		return $this->getRoomByAccessToken($token, $actorType, $actorId, $remoteAccess, $sessionId);
@@ -861,6 +868,7 @@ class Manager {
 		string $actorId,
 		#[SensitiveParameter]
 		string $accessToken,
+		#[SensitiveParameter]
 		?string $sessionId = null,
 	): Room {
 		$query = $this->db->getQueryBuilder();
@@ -1065,7 +1073,7 @@ class Manager {
 	 * @return Room
 	 * @throws RoomNotFoundException
 	 */
-	public function getRoomForSession(?string $userId, ?string $sessionId): Room {
+	public function getRoomForSession(?string $userId, #[SensitiveParameter] ?string $sessionId): Room {
 		if ($sessionId === '' || $sessionId === '0') {
 			throw new RoomNotFoundException();
 		}
@@ -1206,6 +1214,7 @@ class Manager {
 		string $name = '',
 		string $objectType = '',
 		string $objectId = '',
+		#[SensitiveParameter]
 		string $password = '',
 		?int $readOnly = null,
 		?int $listable = null,
@@ -1266,13 +1275,11 @@ class Manager {
 			}
 		}
 		if ($sipEnabled === null) {
-			$default = $this->config->getAppValue('spreed', 'sip_dialin_default', 'none');
-			if ($default !== 'none') {
-				$default = (int)$default;
-				if (in_array($default, [Webinary::SIP_DISABLED, Webinary::SIP_ENABLED, Webinary::SIP_ENABLED_NO_PIN], true)) {
-					$sipEnabled = $default;
-				}
+			$default = $this->appConfig->getAppValueInt(Config::SIP_DIALIN_DEFAULT);
+			if (in_array($default, [Webinary::SIP_DISABLED, Webinary::SIP_ENABLED, Webinary::SIP_ENABLED_NO_PIN], true)) {
+				$sipEnabled = $default;
 			}
+
 		}
 		if ($sipEnabled !== null) {
 			$insert->setValue('sip_enabled', $insert->createNamedParameter($sipEnabled, IQueryBuilder::PARAM_INT));
@@ -1577,7 +1584,7 @@ class Manager {
 	 * @param string $password
 	 * @throws Exception
 	 */
-	public function setPublic(int $roomId, string $password = ''): void {
+	public function setPublic(int $roomId, #[SensitiveParameter] string $password = ''): void {
 		$update = $this->db->getQueryBuilder();
 		$update->update('talk_rooms')
 			->set('type', $update->createNamedParameter(Room::TYPE_PUBLIC, IQueryBuilder::PARAM_INT))

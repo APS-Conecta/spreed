@@ -82,6 +82,7 @@ use OCP\Server;
 use OCP\UserStatus\IManager as IUserStatusManager;
 use OCP\UserStatus\IUserStatus;
 use Psr\Log\LoggerInterface;
+use SensitiveParameter;
 
 class ParticipantService {
 
@@ -533,6 +534,13 @@ class ParticipantService {
 		$this->attendeeMapper->update($attendee);
 	}
 
+	public function setMuteUntil(Participant $participant, int $muteUntil): void {
+		$attendee = $participant->getAttendee();
+		$attendee->setMuteUntil($muteUntil);
+		$attendee->setLastAttendeeActivity($this->timeFactory->getTime());
+		$this->attendeeMapper->update($attendee);
+	}
+
 	/**
 	 * @param RoomService $roomService
 	 * @param Room $room
@@ -543,7 +551,7 @@ class ParticipantService {
 	 * @throws InvalidPasswordException
 	 * @throws UnauthorizedException
 	 */
-	public function joinRoom(RoomService $roomService, Room $room, IUser $user, string $password, bool $passedPasswordProtection = false): Participant {
+	public function joinRoom(RoomService $roomService, Room $room, IUser $user, #[SensitiveParameter] string $password, bool $passedPasswordProtection = false): Participant {
 		$event = new BeforeUserJoinedRoomEvent($room, $user, $password, $passedPasswordProtection);
 		$this->dispatcher->dispatchTyped($event);
 
@@ -600,7 +608,7 @@ class ParticipantService {
 	/**
 	 * @throws UnauthorizedException
 	 */
-	public function joinRoomAsFederatedUser(Room $room, string $actorType, string $actorId, string $sessionId): Participant {
+	public function joinRoomAsFederatedUser(Room $room, string $actorType, string $actorId, #[SensitiveParameter] string $sessionId): Participant {
 		$event = new BeforeFederatedUserJoinedRoomEvent($room, $actorId);
 		$this->dispatcher->dispatchTyped($event);
 
@@ -634,7 +642,7 @@ class ParticipantService {
 	 * @throws InvalidPasswordException
 	 * @throws UnauthorizedException
 	 */
-	public function joinRoomAsNewGuest(RoomService $roomService, Room $room, string $password, bool $passedPasswordProtection = false, ?Participant $previousParticipant = null, ?string $displayName = null, ?string $phoneNumber = null): Participant {
+	public function joinRoomAsNewGuest(RoomService $roomService, Room $room, #[SensitiveParameter] string $password, bool $passedPasswordProtection = false, ?Participant $previousParticipant = null, ?string $displayName = null, ?string $phoneNumber = null): Participant {
 		$event = new BeforeGuestJoinedRoomEvent($room, $password, $passedPasswordProtection);
 		$this->dispatcher->dispatchTyped($event);
 
@@ -2401,7 +2409,7 @@ class ParticipantService {
 	 * @return Participant
 	 * @throws ParticipantNotFoundException When the user is not a participant
 	 */
-	public function getParticipant(Room $room, ?string $userId, $sessionId = null): Participant {
+	public function getParticipant(Room $room, ?string $userId, #[SensitiveParameter] $sessionId = null): Participant {
 		if (!is_string($userId) || $userId === '') {
 			throw new ParticipantNotFoundException('Not a user');
 		}
@@ -2488,7 +2496,7 @@ class ParticipantService {
 	 * @return Participant
 	 * @throws ParticipantNotFoundException When the user is not a participant
 	 */
-	public function getParticipantBySession(Room $room, ?string $sessionId): Participant {
+	public function getParticipantBySession(Room $room, #[SensitiveParameter] ?string $sessionId): Participant {
 		if (!is_string($sessionId) || $sessionId === '' || $sessionId === '0') {
 			throw new ParticipantNotFoundException('Not a user');
 		}
@@ -2512,7 +2520,7 @@ class ParticipantService {
 	 * @return Participant
 	 * @throws ParticipantNotFoundException When the pin is not valid (has no participant assigned)
 	 */
-	public function getParticipantByPin(Room $room, string $pin): Participant {
+	public function getParticipantByPin(Room $room, #[SensitiveParameter] string $pin): Participant {
 		$query = $this->connection->getQueryBuilder();
 		$helper = new SelectHelper();
 		$helper->selectAttendeesTable($query);

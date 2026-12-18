@@ -147,6 +147,9 @@ export const mockedCapabilities: Capabilities = {
 				allowed: true,
 				folder: '/Talk',
 				'conversation-subfolders': true,
+				'default-allow-edit': false,
+				'default-original-quality': false,
+				'guest-uploads': false,
 			},
 			call: {
 				enabled: true,
@@ -181,6 +184,8 @@ export const mockedCapabilities: Capabilities = {
 				'summary-threshold': 100,
 				style: CHAT_STYLE.SPLIT,
 				'matterbridge-enabled': false,
+				'mobile-preload-chat': true,
+				'moderators-edit-messages': true,
 			},
 			conversations: {
 				'can-create': true,
@@ -231,6 +236,8 @@ export const mockedCapabilities: Capabilities = {
 				'allowed',
 				'folder',
 				'conversation-subfolders',
+				'default-allow-edit',
+				'default-original-quality',
 			],
 			call: [
 				'predefined-backgrounds',

@@ -549,6 +549,46 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/ocs/v2.php/apps/spreed/api/{apiVersion}/chat/{token}/{messageId}/file/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get the preview of the file shared with a chat message
+         * @description Allows federated users to load previews from their own server
+         */
+        get: operations["chat-get-message-file-preview"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/ocs/v2.php/apps/spreed/api/{apiVersion}/chat/{token}/{messageId}/file/content": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get the content of the media file shared with a chat message
+         * @description Allows federated users to play audio and show GIFs from their own server
+         */
+        get: operations["chat-get-message-file-content"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/ocs/v2.php/apps/spreed/api/{apiVersion}/chat/{token}/{messageId}": {
         parameters: {
             query?: never;
@@ -719,6 +759,7 @@ export type paths = {
          * @description Creates the caller's conversation subfolder (and the room share) if not yet present, then creates or returns a Draft folder for staging uploads. Simulates the rename-on-conflict logic for each requested filename without requiring the files to already exist.
          *     The returned `folder` is the Draft path — a staging area that is NOT shared with the room, so other participants cannot see in-progress uploads or files from aborted messages. Files are moved into the shared subfolder atomically when the attachment endpoint is called.
          *     Recommended client flow: 1. Call this endpoint to obtain the Draft folder path and predicted final names. 2. Display the predicted names as accessibility placeholders immediately. 3. Upload each file to a random temporary name (e.g. a UUID) inside the returned Draft folder — do NOT upload to the predicted final name. 4. Call the attachment endpoint with the temp path as `filePath` and the original desired name as `fileName`. The server moves the file from Draft into the shared subfolder, resolves any conflicts, and posts the message.
+         *     Guests, email guests and users with a quota of 0 get a temporary upload link instead, when a moderator allowed guest uploads: PUT the file to `public.php/dav/files/{uploadToken}/{file name}`.
          */
         post: operations["chat-probe-attachment-folder"];
         delete?: never;
@@ -943,7 +984,7 @@ export type paths = {
          * Get available languages for live translations
          * @description The returned array provides a list of origin languages ("originLanguages") and a list of target languages ("targetLanguages"). Any origin language can be translated to any target language.
          *     The origin language list can contain "detect_language" as a special value indicating auto-detection support.
-         *     translations are not supported.
+         *     or translations are not supported.
          */
         get: operations["live_transcription-get-available-translation-languages"];
         put?: never;
@@ -1003,6 +1044,7 @@ export type paths = {
         /**
          * Get the linked Matrix account and the homeservers an account can be linked on
          * @description The access token of the linked account is checked with the homeserver, the result is reused for 5 minutes.
+         *     The login types of the homeservers are reused for an hour.
          */
         get: operations["matrix_account-get-account"];
         /** Log in again after the homeserver rejected the access token */
@@ -1070,6 +1112,46 @@ export type paths = {
          * @description The recovery key (security key) unlocks the key backup. The key of the backup is kept, so keys that are missing later are looked up in it.
          */
         post: operations["matrix_account-restore-backup"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/ocs/v2.php/apps/spreed/api/{apiVersion}/matrix/directory/rooms": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Search the public room directory of the homeserver of the linked Matrix account
+         * @description Spaces are left out, as they are not mirrored as conversations.
+         */
+        get: operations["matrix_room-search-rooms"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/ocs/v2.php/apps/spreed/api/{apiVersion}/matrix/directory/users": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Search users in the user directory of the homeserver of the linked Matrix account
+         * @description The homeserver decides which users it finds, e.g. Synapse only finds users who share a room with the searching user or are in a public room unless `user_directory.search_all_users` is enabled.
+         */
+        get: operations["matrix_room-search-users"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1359,6 +1441,23 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/ocs/v2.php/apps/spreed/api/{apiVersion}/recording/{token}/retry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Retry a failed transcription or summary of a call recording */
+        post: operations["recording-retry-task"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/ocs/v2.php/apps/spreed/api/{apiVersion}/recording/{token}/share-chat": {
         parameters: {
             query?: never;
@@ -1389,7 +1488,7 @@ export type paths = {
         /**
          * Create a room with a user, a group or a circle
          * @description With the `conversation-creation-all` capability a lot of new options where introduced. Before that only `$roomType`, `$roomName`, `$objectType` and `$objectId` were supported all the time, and `$password` with the `conversation-creation-password` capability In case the `$roomType` is {@see Room::TYPE_ONE_TO_ONE} only the `$invite` or `$participants` parameter is supported.
-         *     The endpoint can also be used unauthenticated by an external call service by signing the request with the configured shared secret via the `x-nextcloud-talk-external-service-random` and `x-nextcloud-talk-external-service-checksum` headers (SHA256-HMAC of the random seed and the `$owner` user ID).
+         *     The endpoint can also be used unauthenticated by an external call service by signing the request with its private key via the `x-nextcloud-talk-external-service-jwt` header.
          */
         post: operations["room-create-room"];
         delete?: never;
@@ -1444,7 +1543,10 @@ export type paths = {
         };
         /** Get a room */
         get: operations["room-get-single-room"];
-        /** Rename a room */
+        /**
+         * Rename a room
+         * @description The endpoint can also be used unauthenticated by an external call service for its own conversations, by signing the request with its private key via the `x-nextcloud-talk-external-service-jwt` header.
+         */
         put: operations["room-rename-room"];
         post?: never;
         /** Delete a room */
@@ -1697,6 +1799,31 @@ export type paths = {
         get?: never;
         /** Update the mention permissions for a room */
         put: operations["room-set-mention-permissions"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/ocs/v2.php/apps/spreed/api/{apiVersion}/room/{token}/guest-uploads": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get the moderator whose Guests folder stores uploads of participants without storage
+         * @description Required capability: `config => attachments => guest-uploads`
+         */
+        get: operations["room-get-guest-uploads"];
+        /**
+         * Allow or stop uploads of guests, email guests and users with a quota of 0
+         * @description Their files are stored in the Guests folder of the moderator who allowed it.
+         *     Required capability: `config => attachments => guest-uploads`
+         */
+        put: operations["room-set-guest-uploads"];
         post?: never;
         delete?: never;
         options?: never;
@@ -2097,6 +2224,30 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/ocs/v2.php/apps/spreed/api/{apiVersion}/room/{token}/mute": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Mute chat notifications in a conversation until a specific time. Does not alter notification settings for the attendee.
+         * @description Required capability: `mute-conversations`
+         */
+        post: operations["room-mute-conversation"];
+        /**
+         * Unmute chat notifications in a conversation, when they were muted before. Does not alter notification settings for the attendee.
+         * @description Required capability: `mute-conversations`
+         */
+        delete: operations["room-unmute-conversation"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/ocs/v2.php/apps/spreed/api/{apiVersion}/settings/user": {
         parameters: {
             query?: never;
@@ -2352,6 +2503,12 @@ export type components = {
                     folder?: string;
                     /** @description Whether per-conversation subfolders are used for attachments */
                     "conversation-subfolders": boolean;
+                    /** @description Whether shared files are editable by default */
+                    "default-allow-edit": boolean;
+                    /** @description Whether images are uploaded in original quality by default */
+                    "default-original-quality": boolean;
+                    /** @description Whether moderators can let participants without storage upload files */
+                    "guest-uploads": boolean;
                 };
                 call: {
                     /** @description Whether calls are enabled */
@@ -2442,6 +2599,10 @@ export type components = {
                     style: "split" | "unified";
                     /** @description Whether Matterbridge is enabled */
                     "matterbridge-enabled": boolean;
+                    /** @description Whether mobile clients should preload the chat messages of conversations */
+                    "mobile-preload-chat": boolean;
+                    /** @description Whether moderators can edit chat messages of other participants */
+                    "moderators-edit-messages": boolean;
                 };
                 conversations: {
                     /** @description Whether the user can create conversations */
@@ -2680,6 +2841,11 @@ export type components = {
             /** @description Set when a thread is created with this message. If missing, no thread creation is associated with this message */
             threadTitle?: string;
             /**
+             * @description Role of the author at the time of posting. If missing, the author was a regular participant, the conversation has no ranks or the message predates it
+             * @enum {string}
+             */
+            actorRole?: "owner" | "moderator";
+            /**
              * Format: int64
              * @description Set only when a message in a convo is private replied on a 1-1 room. Represents the parent message id
              */
@@ -2916,6 +3082,30 @@ export type components = {
             /** @description Whether another device cross-signed the device of the server, null when encryption is not available on the server */
             verified: boolean | null;
         };
+        MatrixDirectoryRoom: {
+            /** @description Matrix room id, e.g. `!abc:example.org` */
+            roomId: string;
+            /** @description Canonical alias, e.g. `#room:example.org`, empty when the room has none */
+            alias: string;
+            /** @description Empty when the room has no name */
+            name: string;
+            topic: string;
+            /**
+             * Format: int64
+             * @description Number of joined members
+             */
+            members: number;
+            /** @description Join rule of the room, e.g. `public` or `knock`; rooms that are not `public` need an invite */
+            joinRule: string;
+            /** @description Token of the conversation when the room is already mirrored for the user, null otherwise */
+            token: string | null;
+        };
+        MatrixDirectoryUser: {
+            /** @description Full Matrix user id, e.g. `@alice:example.org` */
+            mxid: string;
+            /** @description Empty when the user has no display name */
+            displayName: string;
+        };
         MatrixHomeserver: {
             /** @description SnowflakeID */
             id: string;
@@ -2924,6 +3114,20 @@ export type components = {
             baseUrl: string;
             enabled: boolean;
             specVersions: string[];
+        };
+        MatrixIdentityProvider: {
+            /** @description Id of the identity provider on the homeserver, e.g. `oidc-github` */
+            id: string;
+            /** @description Name shown to users */
+            name: string;
+        };
+        MatrixLinkHomeserver: components["schemas"]["MatrixHomeserver"] & {
+            /** @description Whether the homeserver offers a password login */
+            passwordLogin: boolean;
+            /** @description Whether the homeserver offers single sign-on */
+            ssoLogin: boolean;
+            /** @description Identity providers of the single sign-on, empty when the homeserver does not list them */
+            ssoProviders: components["schemas"]["MatrixIdentityProvider"][];
         };
         MatrixVerification: {
             /** @description One of `requested`, `ready`, `started`, `accepted`, `keys_exchanged`, `mac_sent`, `done` and `cancelled` */
@@ -3301,6 +3505,8 @@ export type components = {
              * @description Timestamp when the lobby will be automatically disabled (only available with `webinary-lobby` capability)
              */
             lobbyTimer: number;
+            /** @description Server name of the Matrix room (only available for conversations synced with a Matrix room) */
+            matrixServer?: string;
             /**
              * Format: int64
              * @description Whether all participants can mention using `@all` or only moderators (see [constants list](https://nextcloud-talk.readthedocs.io/en/latest/constants#mention-permissions)) (only available with `mention-permissions` capability)
@@ -3417,6 +3623,13 @@ export type components = {
              * @description Bit-flag of enabled attributes of this conversation (only available with capability: `conversation-attributes`). See [attributes list](https://nextcloud-talk.readthedocs.io/en/latest/constants/#conversation-attributes) for details
              */
             attributes: number;
+            /**
+             * Format: int64
+             * @description Required capability: `mute-conversations`. Timestamp until the conversation is muted, i.e. not receiving chat notifications
+             */
+            muteUntil: number;
+            /** @description Required capability: `config => attachments => guest-uploads`. Whether participants without storage can upload files into the storage of a moderator */
+            guestUploads: boolean;
         };
         RoomLastMessage: components["schemas"]["ChatMessage"] | components["schemas"]["ChatProxyMessage"];
         RoomWithInvalidInvitations: components["schemas"]["Room"] & {
@@ -3466,6 +3679,10 @@ export type components = {
             server: string;
             /** @description URL of the Nextcloud server for federation */
             nextcloudServer: string;
+            /** @description Authentication parameters for the federation join request */
+            joinAuthParams?: {
+                token: string;
+            };
             /** @description Authentication parameters for the hello request */
             helloAuthParams: {
                 token: string;
@@ -6591,6 +6808,105 @@ export interface operations {
             };
         };
     };
+    "chat-get-message-file-preview": {
+        parameters: {
+            query?: {
+                /** @description Width of the preview */
+                x?: number;
+                /** @description Height of the preview */
+                y?: number;
+            };
+            header: {
+                /** @description Set to 1 when the request is performed by another Nextcloud Server to indicate a federation request */
+                "x-nextcloud-federation"?: string;
+                /** @description Required to be true for the API request to pass */
+                "OCS-APIRequest": boolean;
+            };
+            path: {
+                apiVersion: "v1";
+                token: string;
+                /** @description ID of the message */
+                messageId: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Preview returned */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "*/*": string;
+                };
+            };
+            /** @description Message has no file or no preview is available */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        ocs: {
+                            meta: components["schemas"]["OCSMeta"];
+                            data: {
+                                /** @enum {string} */
+                                error: "file";
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    "chat-get-message-file-content": {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Set to 1 when the request is performed by another Nextcloud Server to indicate a federation request */
+                "x-nextcloud-federation"?: string;
+                /** @description Required to be true for the API request to pass */
+                "OCS-APIRequest": boolean;
+            };
+            path: {
+                apiVersion: "v1";
+                token: string;
+                /** @description ID of the message */
+                messageId: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description File content returned */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "*/*": string;
+                };
+            };
+            /** @description Message has no media file or downloading is not allowed */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        ocs: {
+                            meta: components["schemas"]["OCSMeta"];
+                            data: {
+                                /** @enum {string} */
+                                error: "file";
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
     "chat-edit-message": {
         parameters: {
             query?: never;
@@ -7510,11 +7826,16 @@ export interface operations {
                      * @default false
                      */
                     allowUpdate?: boolean;
+                    /**
+                     * @description Whether the client can upload through an upload link
+                     * @default false
+                     */
+                    supportsUploadLink?: boolean;
                 };
             };
         };
         responses: {
-            /** @description Draft folder path and rename map returned */
+            /** @description Draft folder path or upload link and rename map returned */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -7528,13 +7849,15 @@ export interface operations {
                                 renames: {
                                     [key: string]: string;
                                 }[];
+                                uploadToken?: string;
+                                uploadPassword?: string;
                             };
                         };
                     };
                 };
             };
-            /** @description Current user is not logged in */
-            401: {
+            /** @description Guest uploads are not allowed in this conversation */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -7542,7 +7865,25 @@ export interface operations {
                     "application/json": {
                         ocs: {
                             meta: components["schemas"]["OCSMeta"];
-                            data: unknown;
+                            data: {
+                                error: string;
+                            };
+                        };
+                    };
+                };
+            };
+            /** @description Too many guest uploads */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        ocs: {
+                            meta: components["schemas"]["OCSMeta"];
+                            data: {
+                                error: string;
+                            };
                         };
                     };
                 };
@@ -7632,6 +7973,11 @@ export interface operations {
                      * @default false
                      */
                     allowUpdate?: boolean;
+                    /**
+                     * @description Upload link from the probe endpoint, for participants without storage
+                     * @default
+                     */
+                    uploadToken?: string;
                 };
             };
         };
@@ -7670,8 +8016,8 @@ export interface operations {
                     };
                 };
             };
-            /** @description Current user is not logged in */
-            401: {
+            /** @description Guest uploads are not allowed in this conversation */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -7679,7 +8025,9 @@ export interface operations {
                     "application/json": {
                         ocs: {
                             meta: components["schemas"]["OCSMeta"];
-                            data: unknown;
+                            data: {
+                                error: string;
+                            };
                         };
                     };
                 };
@@ -8409,6 +8757,23 @@ export interface operations {
                     };
                 };
             };
+            /** @description Live transcription is not available in Matrix conversations */
+            406: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        ocs: {
+                            meta: components["schemas"]["OCSMeta"];
+                            data: {
+                                /** @enum {string} */
+                                error: "matrix";
+                            };
+                        };
+                    };
+                };
+            };
         };
     };
     "live_transcription-disable": {
@@ -8489,7 +8854,7 @@ export interface operations {
                     };
                 };
             };
-            /** @description The external app "live_transcription" is not available */
+            /** @description The external app in Config::LIVE_TRANSCRIPTION_APP_ID for live transcription is not available */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -8544,7 +8909,7 @@ export interface operations {
                     };
                 };
             };
-            /** @description The external app "live_transcription" is not available or */
+            /** @description The external app in Config::LIVE_TRANSCRIPTION_APP_ID for live transcription is not available */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -8717,7 +9082,7 @@ export interface operations {
                                 canLink: boolean;
                                 account: components["schemas"]["MatrixAccount"] | null;
                                 connected: boolean;
-                                homeservers: components["schemas"]["MatrixHomeserver"][];
+                                homeservers: components["schemas"]["MatrixLinkHomeserver"][];
                             };
                         };
                     };
@@ -8843,6 +9208,25 @@ export interface operations {
                     };
                 };
             };
+            /** @description The homeserver limits the login attempts, `retryAfter` is the number of seconds to wait when the homeserver tells it */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        ocs: {
+                            meta: components["schemas"]["OCSMeta"];
+                            data: {
+                                /** @enum {string} */
+                                error: "ratelimited";
+                                /** Format: int64 */
+                                retryAfter: number | null;
+                            };
+                        };
+                    };
+                };
+            };
             /** @description Homeserver unreachable */
             502: {
                 headers: {
@@ -8948,6 +9332,25 @@ export interface operations {
                             meta: components["schemas"]["OCSMeta"];
                             data: {
                                 error: string;
+                            };
+                        };
+                    };
+                };
+            };
+            /** @description The homeserver limits the login attempts, `retryAfter` is the number of seconds to wait when the homeserver tells it */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        ocs: {
+                            meta: components["schemas"]["OCSMeta"];
+                            data: {
+                                /** @enum {string} */
+                                error: "ratelimited";
+                                /** Format: int64 */
+                                retryAfter: number | null;
                             };
                         };
                     };
@@ -9530,6 +9933,216 @@ export interface operations {
             };
         };
     };
+    "matrix_room-search-rooms": {
+        parameters: {
+            query?: {
+                /** @description Matches name, topic and alias of the rooms, empty for all rooms */
+                search?: string;
+                /** @description Number of rooms per page, at most 50 */
+                limit?: number;
+                /** @description Pagination token of the previous page */
+                since?: string;
+            };
+            header: {
+                /** @description Required to be true for the API request to pass */
+                "OCS-APIRequest": boolean;
+            };
+            path: {
+                apiVersion: "v1";
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Rooms of the directory, `nextBatch` is null on the last page. `total` is the estimate of the homeserver for its whole directory, which does not take the search term into account, or null when it has none */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        ocs: {
+                            meta: components["schemas"]["OCSMeta"];
+                            data: {
+                                rooms: components["schemas"]["MatrixDirectoryRoom"][];
+                                nextBatch: string | null;
+                                /** Format: int64 */
+                                total: number | null;
+                            };
+                        };
+                    };
+                };
+            };
+            /** @description Current user is not logged in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        ocs: {
+                            meta: components["schemas"]["OCSMeta"];
+                            data: unknown;
+                        };
+                    };
+                };
+            };
+            /** @description Matrix account not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        ocs: {
+                            meta: components["schemas"]["OCSMeta"];
+                            data: {
+                                /** @enum {string} */
+                                error: "account" | "matrix" | "ratelimited" | "unreachable";
+                            };
+                        };
+                    };
+                };
+            };
+            /** @description The Matrix homeserver rate limited the search */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        ocs: {
+                            meta: components["schemas"]["OCSMeta"];
+                            data: {
+                                /** @enum {string} */
+                                error: "account" | "matrix" | "ratelimited" | "unreachable";
+                            };
+                        };
+                    };
+                };
+            };
+            /** @description The Matrix homeserver could not be reached or rejected the search */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        ocs: {
+                            meta: components["schemas"]["OCSMeta"];
+                            data: {
+                                /** @enum {string} */
+                                error: "account" | "matrix" | "ratelimited" | "unreachable";
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    "matrix_room-search-users": {
+        parameters: {
+            query?: {
+                /** @description Name or Matrix user id */
+                search?: string;
+                /** @description Number of users, at most 50 */
+                limit?: number;
+            };
+            header: {
+                /** @description Required to be true for the API request to pass */
+                "OCS-APIRequest": boolean;
+            };
+            path: {
+                apiVersion: "v1";
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Users found, `limited` is true when the homeserver has more results */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        ocs: {
+                            meta: components["schemas"]["OCSMeta"];
+                            data: {
+                                users: components["schemas"]["MatrixDirectoryUser"][];
+                                limited: boolean;
+                            };
+                        };
+                    };
+                };
+            };
+            /** @description Current user is not logged in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        ocs: {
+                            meta: components["schemas"]["OCSMeta"];
+                            data: unknown;
+                        };
+                    };
+                };
+            };
+            /** @description Matrix account not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        ocs: {
+                            meta: components["schemas"]["OCSMeta"];
+                            data: {
+                                /** @enum {string} */
+                                error: "account" | "matrix" | "ratelimited" | "unreachable";
+                            };
+                        };
+                    };
+                };
+            };
+            /** @description The Matrix homeserver rate limited the search */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        ocs: {
+                            meta: components["schemas"]["OCSMeta"];
+                            data: {
+                                /** @enum {string} */
+                                error: "account" | "matrix" | "ratelimited" | "unreachable";
+                            };
+                        };
+                    };
+                };
+            };
+            /** @description The Matrix homeserver could not be reached or rejected the search */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        ocs: {
+                            meta: components["schemas"]["OCSMeta"];
+                            data: {
+                                /** @enum {string} */
+                                error: "account" | "matrix" | "ratelimited" | "unreachable";
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
     "matrix_room-accept-invite": {
         parameters: {
             query?: never;
@@ -9961,6 +10574,22 @@ export interface operations {
                     };
                 };
             };
+            /** @description Room can not be found or Matterbridge is disabled */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        ocs: {
+                            meta: components["schemas"]["OCSMeta"];
+                            data: {
+                                error: string;
+                            };
+                        };
+                    };
+                };
+            };
         };
     };
     "matterbridge-edit-bridge-of-room": {
@@ -10014,6 +10643,22 @@ export interface operations {
                         ocs: {
                             meta: components["schemas"]["OCSMeta"];
                             data: unknown;
+                        };
+                    };
+                };
+            };
+            /** @description Room can not be found or Matterbridge is disabled */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        ocs: {
+                            meta: components["schemas"]["OCSMeta"];
+                            data: {
+                                error: string;
+                            };
                         };
                     };
                 };
@@ -10079,6 +10724,22 @@ export interface operations {
                     };
                 };
             };
+            /** @description Room can not be found or Matterbridge is disabled */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        ocs: {
+                            meta: components["schemas"]["OCSMeta"];
+                            data: {
+                                error: string;
+                            };
+                        };
+                    };
+                };
+            };
             /** @description Deleting bridge is not possible */
             406: {
                 headers: {
@@ -10136,6 +10797,22 @@ export interface operations {
                         ocs: {
                             meta: components["schemas"]["OCSMeta"];
                             data: unknown;
+                        };
+                    };
+                };
+            };
+            /** @description Room can not be found or Matterbridge is disabled */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        ocs: {
+                            meta: components["schemas"]["OCSMeta"];
+                            data: {
+                                error: string;
+                            };
                         };
                     };
                 };
@@ -10659,6 +11336,22 @@ export interface operations {
                 content: {
                     "application/vnd.oasis.opendocument.spreadsheet": string;
                     "text/csv": string;
+                };
+            };
+            /** @description Poll is not closed yet */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        ocs: {
+                            meta: components["schemas"]["OCSMeta"];
+                            data: {
+                                error: string;
+                            };
+                        };
+                    };
                 };
             };
             /** @description Missing permissions to export poll */
@@ -11256,6 +11949,82 @@ export interface operations {
             };
         };
     };
+    "recording-retry-task": {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Required to be true for the API request to pass */
+                "OCS-APIRequest": boolean;
+            };
+            path: {
+                apiVersion: "v1";
+                token: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /**
+                     * Format: int64
+                     * @description ID of the failed task
+                     */
+                    taskId: number;
+                    /**
+                     * Format: int64
+                     * @description Timestamp of the notification to be dismissed
+                     */
+                    timestamp: number;
+                };
+            };
+        };
+        responses: {
+            /** @description Task rescheduled successfully */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        ocs: {
+                            meta: components["schemas"]["OCSMeta"];
+                            data: unknown;
+                        };
+                    };
+                };
+            };
+            /** @description Retrying the task is not possible */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        ocs: {
+                            meta: components["schemas"]["OCSMeta"];
+                            data: {
+                                error: string;
+                            };
+                        };
+                    };
+                };
+            };
+            /** @description Current user is not logged in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        ocs: {
+                            meta: components["schemas"]["OCSMeta"];
+                            data: unknown;
+                        };
+                    };
+                };
+            };
+        };
+    };
     "recording-share-to-chat": {
         parameters: {
             query?: never;
@@ -11392,10 +12161,8 @@ export interface operations {
         parameters: {
             query?: never;
             header: {
-                /** @description Random seed (at least 32 bytes) used together with the owner user ID to generate the SHA256-HMAC request checksum */
-                "x-nextcloud-talk-external-service-random"?: string;
-                /** @description SHA256-HMAC checksum over the concatenation of the random seed and the owner user ID, signed with the shared external call service secret, to verify authenticity from the external call service */
-                "x-nextcloud-talk-external-service-checksum"?: string;
+                /** @description ES384 JWT signed with the private key of the external call service, with the claims `iat`, `exp` (at most 60 seconds after `iat`), `jti` (unique, at least 32 characters), `method`, `uri` (request URI including web root and query string, e.g. `/ocs/v2.php/apps/spreed/…`) and `body` (SHA256 hex of the raw request body) */
+                "x-nextcloud-talk-external-service-jwt"?: string;
                 /** @description Required to be true for the API request to pass */
                 "OCS-APIRequest": boolean;
             };
@@ -11518,7 +12285,7 @@ export interface operations {
                      */
                     participants?: components["schemas"]["InvitationList"];
                     /**
-                     * @description User ID that will be used as actor and made owner of the conversation. Required when the request is authenticated via the `x-nextcloud-talk-external-service-random` and `x-nextcloud-talk-external-service-checksum` headers, otherwise ignored.
+                     * @description User ID that will be used as actor and made owner of the conversation. Required when the request is authenticated as external call service, otherwise ignored.
                      * @default
                      */
                     owner?: string;
@@ -11825,6 +12592,8 @@ export interface operations {
         parameters: {
             query?: never;
             header: {
+                /** @description ES384 JWT signed with the private key of the external call service, with the claims `iat`, `exp` (at most 60 seconds after `iat`), `jti` (unique, at least 32 characters), `method`, `uri` (request URI including web root and query string, e.g. `/ocs/v2.php/apps/spreed/…`) and `body` (SHA256 hex of the raw request body) */
+                "x-nextcloud-talk-external-service-jwt"?: string;
                 /** @description Required to be true for the API request to pass */
                 "OCS-APIRequest": boolean;
             };
@@ -11839,6 +12608,11 @@ export interface operations {
                 "application/json": {
                     /** @description New name */
                     roomName: string;
+                    /**
+                     * @description User ID of an owner of the conversation that will be used as actor. Required when the request is authenticated as external call service, otherwise ignored.
+                     * @default
+                     */
+                    owner?: string;
                 };
             };
         };
@@ -13373,6 +14147,137 @@ export interface operations {
                                  * @enum {integer}
                                  */
                                 forced?: 0 | 1;
+                            };
+                        };
+                    };
+                };
+            };
+            /** @description Current user is not logged in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        ocs: {
+                            meta: components["schemas"]["OCSMeta"];
+                            data: unknown;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    "room-get-guest-uploads": {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Required to be true for the API request to pass */
+                "OCS-APIRequest": boolean;
+            };
+            path: {
+                apiVersion: "v4";
+                token: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Display name of the moderator, and the path of the folder in their files when they are the current user */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        ocs: {
+                            meta: components["schemas"]["OCSMeta"];
+                            data: {
+                                owner: string;
+                                path: string | null;
+                            };
+                        };
+                    };
+                };
+            };
+            /** @description Current user is not logged in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        ocs: {
+                            meta: components["schemas"]["OCSMeta"];
+                            data: unknown;
+                        };
+                    };
+                };
+            };
+            /** @description Guest uploads are off */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        ocs: {
+                            meta: components["schemas"]["OCSMeta"];
+                            data: unknown;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    "room-set-guest-uploads": {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Required to be true for the API request to pass */
+                "OCS-APIRequest": boolean;
+            };
+            path: {
+                apiVersion: "v4";
+                token: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** @description Whether participants without storage may upload files into the current user's storage */
+                    allowed: boolean;
+                };
+            };
+        };
+        responses: {
+            /** @description Setting updated successfully */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        ocs: {
+                            meta: components["schemas"]["OCSMeta"];
+                            data: components["schemas"]["Room"];
+                        };
+                    };
+                };
+            };
+            /** @description Updating the setting is not possible */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        ocs: {
+                            meta: components["schemas"]["OCSMeta"];
+                            data: {
+                                /** @enum {string} */
+                                error: "breakout-room" | "federated" | "folder" | "matrix" | "storage" | "type" | "unavailable";
                             };
                         };
                     };
@@ -15293,6 +16198,123 @@ export interface operations {
             };
         };
     };
+    "room-mute-conversation": {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Required to be true for the API request to pass */
+                "OCS-APIRequest": boolean;
+            };
+            path: {
+                apiVersion: "v4";
+                token: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /**
+                     * Format: int64
+                     * @description Unix timestamp until notifications are muted
+                     */
+                    muteUntil: number;
+                };
+            };
+        };
+        responses: {
+            /** @description Conversation muted */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        ocs: {
+                            meta: components["schemas"]["OCSMeta"];
+                            data: components["schemas"]["Room"];
+                        };
+                    };
+                };
+            };
+            /** @description Timestamp is in the past */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        ocs: {
+                            meta: components["schemas"]["OCSMeta"];
+                            data: {
+                                /** @enum {string} */
+                                error: "mute-until";
+                            };
+                        };
+                    };
+                };
+            };
+            /** @description Current user is not logged in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        ocs: {
+                            meta: components["schemas"]["OCSMeta"];
+                            data: unknown;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    "room-unmute-conversation": {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Required to be true for the API request to pass */
+                "OCS-APIRequest": boolean;
+            };
+            path: {
+                apiVersion: "v4";
+                token: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Conversation unmuted */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        ocs: {
+                            meta: components["schemas"]["OCSMeta"];
+                            data: components["schemas"]["Room"];
+                        };
+                    };
+                };
+            };
+            /** @description Current user is not logged in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        ocs: {
+                            meta: components["schemas"]["OCSMeta"];
+                            data: unknown;
+                        };
+                    };
+                };
+            };
+        };
+    };
     "settings-set-user-setting": {
         parameters: {
             query?: never;
@@ -15908,6 +16930,23 @@ export interface operations {
                             data: {
                                 /** @enum {string} */
                                 error: "thread";
+                            };
+                        };
+                    };
+                };
+            };
+            /** @description Threads can not be renamed in Matrix conversations */
+            406: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        ocs: {
+                            meta: components["schemas"]["OCSMeta"];
+                            data: {
+                                /** @enum {string} */
+                                error: "matrix";
                             };
                         };
                     };

@@ -22,6 +22,8 @@ use OCA\Talk\Matrix\Model\Account;
 use OCA\Talk\Matrix\Model\AccountMapper;
 use OCA\Talk\Matrix\Model\EventMap;
 use OCA\Talk\Matrix\Model\EventMapMapper;
+use OCA\Talk\Matrix\Model\MatrixMember;
+use OCA\Talk\Matrix\Model\MatrixMemberMapper;
 use OCA\Talk\Matrix\Model\MatrixRoom;
 use OCA\Talk\Matrix\Model\MatrixRoomMapper;
 use OCA\Talk\Matrix\Service\AccountService;
@@ -53,6 +55,7 @@ use Test\TestCase;
 class SendServiceTest extends TestCase {
 	private AccountService&MockObject $accountService;
 	private MatrixRoomMapper&MockObject $roomMapper;
+	private MatrixMemberMapper&MockObject $memberMapper;
 	private ChatManager&MockObject $chatManager;
 	private RoomSyncService&MockObject $roomSyncService;
 	private CryptoService&MockObject $cryptoService;
@@ -62,6 +65,8 @@ class SendServiceTest extends TestCase {
 	private Participant&MockObject $participant;
 	private ?Account $account;
 	private bool $encrypted = false;
+	private bool $membersOutdated = true;
+	private string $encryptionAlgorithm = 'm.megolm.v1.aes-sha2';
 	private array $powerLevels = [];
 	/** @var array<string, EventMap> */
 	private array $eventMaps = [];
@@ -115,12 +120,17 @@ class SendServiceTest extends TestCase {
 		$this->roomMapper = $this->createMock(MatrixRoomMapper::class);
 		$this->roomMapper->method('getById')->with('100')->willReturnCallback(fn (): MatrixRoom => MatrixRoom::fromRow([
 			'id' => '100',
+			'account_id' => '7',
 			'room_id' => 23,
 			'matrix_room_id' => '!room:example.org',
 			'encrypted' => $this->encrypted,
+			'members_outdated' => $this->membersOutdated,
+			'encryption_algorithm' => $this->encrypted ? $this->encryptionAlgorithm : null,
 			'power_levels' => $this->powerLevels !== [] ? json_encode($this->powerLevels) : null,
 			'creator' => '@carol:example.org',
 		]));
+
+		$this->memberMapper = $this->createMock(MatrixMemberMapper::class);
 
 		$eventMapMapper = $this->createMock(EventMapMapper::class);
 		$eventMapMapper->method('insertIfNew')->willReturnCallback(function (EventMap $eventMap): bool {
@@ -168,6 +178,7 @@ class SendServiceTest extends TestCase {
 			$this->accountService,
 			$accountMapper,
 			$this->roomMapper,
+			$this->memberMapper,
 			$eventMapMapper,
 			$this->roomSyncService,
 			$this->cryptoService,
@@ -323,6 +334,17 @@ class SendServiceTest extends TestCase {
 		$this->service->sendMessage($this->room, $this->participant, 'Hi', null, '', false);
 	}
 
+	public function testEncryptedRoomWithUnknownAlgorithmIsRefused(): void {
+		$this->encrypted = true;
+		$this->encryptionAlgorithm = 'm.megolm.v2.unknown';
+		$this->cryptoService->method('isAvailable')->willReturn(true);
+		$this->cryptoService->expects(self::never())->method('encryptRoomEvent');
+		$this->chatManager->expects(self::never())->method('sendMessage');
+
+		$this->expectExceptionObject(new SendException('encrypted', 400));
+		$this->service->sendMessage($this->room, $this->participant, 'Hi', null, '', false);
+	}
+
 	public function testMessageToEncryptedRoom(): void {
 		$this->encrypted = true;
 		$this->cryptoService->method('isAvailable')->willReturn(true);
@@ -341,6 +363,30 @@ class SendServiceTest extends TestCase {
 		self::assertSame('/_matrix/client/v3/rooms/%21room%3Aexample.org/send/m.room.encrypted/nctransaction', $this->requests[1]->getUri()->getPath());
 		self::assertSame(['algorithm' => 'm.megolm.v1.aes-sha2', 'ciphertext' => 'secret'], $this->requestBody(1));
 		self::assertSame('m.room.message', $this->eventMaps['$sent']->getEventType());
+	}
+
+	public function testMessageToEncryptedRoomUsesStoredMembers(): void {
+		$this->encrypted = true;
+		$this->membersOutdated = false;
+		$member = static fn (string $mxid, string $membership): MatrixMember => MatrixMember::fromRow(['matrix_room_id' => '100', 'mxid' => $mxid, 'membership' => $membership]);
+		$this->memberMapper->method('getForRoom')->with('100')->willReturn([
+			'@alice:example.org' => $member('@alice:example.org', 'join'),
+			'@bob:example.org' => $member('@bob:example.org', 'invite'),
+			'@carol:example.org' => $member('@carol:example.org', 'ban'),
+			'@erin:example.org' => $member('@erin:example.org', 'leave'),
+		]);
+		$this->cryptoService->method('isAvailable')->willReturn(true);
+		$this->cryptoService->expects(self::once())
+			->method('encryptRoomEvent')
+			->with($this->account, self::anything(), '!room:example.org', ['@alice:example.org', '@bob:example.org'], 'm.room.message', self::anything())
+			->willReturn(['algorithm' => 'm.megolm.v1.aes-sha2', 'ciphertext' => 'secret']);
+		$this->responses[] = $this->json(200, ['event_id' => '$sent']);
+		$this->chatManager->expects(self::once())->method('sendMessage')->willReturn($this->comment(12));
+
+		$this->service->sendMessage($this->room, $this->participant, 'Hi', null, '', false);
+
+		self::assertCount(1, $this->requests, 'The members are not fetched from the homeserver');
+		self::assertSame('/_matrix/client/v3/rooms/%21room%3Aexample.org/send/m.room.encrypted/nctransaction', $this->requests[0]->getUri()->getPath());
 	}
 
 	public function testDeviceWithoutKeysCanNotSendToEncryptedRoom(): void {
@@ -382,6 +428,16 @@ class SendServiceTest extends TestCase {
 
 		$this->expectExceptionObject(new SendException('account', 403));
 		$this->service->sendMessage($this->room, $this->participant, 'Hi', null, '', false);
+	}
+
+	public function testOtherAccountIsRefused(): void {
+		$bob = $this->createMock(Participant::class);
+		$bob->method('getAttendee')->willReturn(Attendee::fromRow(['actor_type' => Attendee::ACTOR_USERS, 'actor_id' => 'bob']));
+		$this->chatManager->expects(self::never())->method('sendMessage');
+
+		// Bob's account did not join the Matrix room of this conversation
+		$this->expectExceptionObject(new SendException('account', 403));
+		$this->service->sendMessage($this->room, $bob, 'Hi', null, '', false);
 	}
 
 	public function testServerErrorsAreRetried(): void {
@@ -582,13 +638,25 @@ class SendServiceTest extends TestCase {
 	public function testKickRequiresHigherLevel(): void {
 		$this->powerLevels = ['users' => ['@alice:example.org' => 50, '@bob:example.org' => 50]];
 
+		$this->memberMapper->expects(self::never())->method('setMembership');
+
 		$this->expectExceptionObject(new SendException('permission', 403));
+		$this->service->kick($this->room, $this->participant, Attendee::fromRow(['actor_type' => Attendee::ACTOR_MATRIX, 'actor_id' => '@bob:example.org']));
+	}
+
+	public function testKickFailsKeepsMembership(): void {
+		$this->powerLevels = ['users' => ['@alice:example.org' => 100]];
+		$this->responses[] = $this->json(500, ['errcode' => 'M_UNKNOWN', 'error' => 'Oops']);
+		$this->memberMapper->expects(self::never())->method('setMembership');
+
+		$this->expectExceptionObject(new SendException('matrix', 502));
 		$this->service->kick($this->room, $this->participant, Attendee::fromRow(['actor_type' => Attendee::ACTOR_MATRIX, 'actor_id' => '@bob:example.org']));
 	}
 
 	public function testKick(): void {
 		$this->powerLevels = ['users' => ['@alice:example.org' => 100]];
 		$this->responses[] = $this->json(200, []);
+		$this->memberMapper->expects(self::once())->method('setMembership')->with(self::anything(), '@bob:example.org', 'leave');
 
 		$this->service->kick($this->room, $this->participant, Attendee::fromRow(['actor_type' => Attendee::ACTOR_USERS, 'actor_id' => 'bob']));
 

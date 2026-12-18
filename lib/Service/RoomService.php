@@ -74,6 +74,7 @@ use OCP\Security\IHasher;
 use OCP\Server;
 use OCP\Share\IManager as IShareManager;
 use Psr\Log\LoggerInterface;
+use SensitiveParameter;
 
 /**
  * @psalm-import-type TalkRoom from ResponseDefinitions
@@ -146,6 +147,7 @@ class RoomService {
 		?IUser $owner = null,
 		string $objectType = '',
 		string $objectId = '',
+		#[SensitiveParameter]
 		string $password = '',
 		int $readOnly = Room::READ_WRITE,
 		int $listable = Room::LISTABLE_NONE,
@@ -219,6 +221,7 @@ class RoomService {
 			Room::OBJECT_TYPE_EVENT,
 			Room::OBJECT_TYPE_EXTENDED_CONVERSATION,
 			Room::OBJECT_TYPE_INSTANT_MEETING,
+			Room::OBJECT_TYPE_TEAM,
 		];
 		if ($allowInternalTypes) {
 			$objectTypes[] = BreakoutRoom::PARENT_OBJECT_TYPE;
@@ -244,6 +247,11 @@ class RoomService {
 		}
 
 		if ($objectType === Room::OBJECT_TYPE_EXTERNAL_CALL) {
+			// Lowercase only, so the same meeting can not be created twice with different casing
+			if (!preg_match('/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/', $objectId)) {
+				throw new CreationException(CreationException::REASON_OBJECT_ID);
+			}
+
 			try {
 				$room = $this->manager->getRoomByObject(Room::OBJECT_TYPE_EXTERNAL_CALL, $objectId);
 				throw new CreationException(CreationException::REASON_OBJECT, $room);
@@ -253,6 +261,15 @@ class RoomService {
 
 			$this->session->set('talk-overwrite-actor-type', Attendee::ACTOR_GUESTS);
 			$this->session->set('talk-overwrite-actor-id', Attendee::ACTOR_ID_SYSTEM);
+		}
+
+		if ($objectType === Room::OBJECT_TYPE_TEAM) {
+			if ($type !== Room::TYPE_GROUP) {
+				throw new CreationException(CreationException::REASON_TYPE);
+			}
+			// Only the members of the team: no listing and no dial-in
+			$listable = Room::LISTABLE_NONE;
+			$sipEnabled = Webinary::SIP_DISABLED;
 		}
 
 		if ($type === Room::TYPE_PUBLIC && $password === '' && $this->config->isPasswordEnforced()) {
@@ -437,6 +454,11 @@ class RoomService {
 
 		if ($room->isClassified() && $newSipEnabled !== Webinary::SIP_DISABLED) {
 			throw new SipConfigurationException(SipConfigurationException::REASON_CLASSIFIED);
+		}
+
+		if ($room->getObjectType() === Room::OBJECT_TYPE_TEAM && $newSipEnabled !== Webinary::SIP_DISABLED) {
+			// Only the members of the team, no phone guests
+			throw new SipConfigurationException(SipConfigurationException::REASON_TYPE);
 		}
 
 		if ($room->getObjectType() === BreakoutRoom::PARENT_OBJECT_TYPE) {
@@ -712,39 +734,7 @@ class RoomService {
 			return;
 		}
 
-		if ($room->isClassified() && $newType === Room::TYPE_PUBLIC) {
-			// Classified conversations can never be turned into a public link
-			// (which would also allow guest access).
-			throw new TypeException(TypeException::REASON_CLASSIFIED);
-		}
-
-		if (!$allowSwitchingOneToOne && $oldType === Room::TYPE_ONE_TO_ONE) {
-			throw new TypeException(TypeException::REASON_TYPE);
-		}
-
-		if ($oldType === Room::TYPE_ONE_TO_ONE_FORMER) {
-			throw new TypeException(TypeException::REASON_TYPE);
-		}
-
-		if ($oldType === Room::TYPE_NOTE_TO_SELF) {
-			throw new TypeException(TypeException::REASON_TYPE);
-		}
-
-		if (!in_array($newType, [Room::TYPE_GROUP, Room::TYPE_PUBLIC, Room::TYPE_ONE_TO_ONE_FORMER], true)) {
-			throw new TypeException(TypeException::REASON_VALUE);
-		}
-
-		if ($newType === Room::TYPE_ONE_TO_ONE_FORMER && $oldType !== Room::TYPE_ONE_TO_ONE) {
-			throw new TypeException(TypeException::REASON_VALUE);
-		}
-
-		if ($room->getBreakoutRoomMode() !== BreakoutRoom::MODE_NOT_CONFIGURED) {
-			throw new TypeException(TypeException::REASON_BREAKOUT_ROOM);
-		}
-
-		if ($room->getObjectType() === BreakoutRoom::PARENT_OBJECT_TYPE) {
-			throw new TypeException(TypeException::REASON_BREAKOUT_ROOM);
-		}
+		$this->validateRoomTypeSwitch($room, $oldType, $newType, $allowSwitchingOneToOne);
 
 		$event = new BeforeRoomModifiedEvent($room, ARoomModifiedEvent::PROPERTY_TYPE, $newType, $oldType);
 		$this->dispatcher->dispatchTyped($event);
@@ -764,7 +754,7 @@ class RoomService {
 			$delete->delete('talk_attendees')
 				->where($delete->expr()->eq('room_id', $delete->createNamedParameter($room->getId(), IQueryBuilder::PARAM_INT)))
 				->andWhere($delete->expr()->in('participant_type', $delete->createNamedParameter([Participant::GUEST, Participant::GUEST_MODERATOR, Participant::USER_SELF_JOINED], IQueryBuilder::PARAM_INT_ARRAY)))
-				->andWhere($delete->expr()->neq('actor_type', $delete->createNamedParameter(Attendee::ACTOR_EMAILS, IQueryBuilder::PARAM_INT)));
+				->andWhere($delete->expr()->neq('actor_type', $delete->createNamedParameter(Attendee::ACTOR_EMAILS)));
 			$delete->executeStatement();
 		}
 
@@ -775,14 +765,17 @@ class RoomService {
 	/**
 	 * @throws PasswordException|TypeException
 	 */
-	public function makePublicWithPassword(Room $room, string $password): void {
-		if ($room->getType() === Room::TYPE_PUBLIC) {
+	public function makePublicWithPassword(Room $room, #[SensitiveParameter] string $password): void {
+		$oldType = $room->getType();
+		if ($oldType === Room::TYPE_PUBLIC) {
 			return;
 		}
 
-		if ($room->getType() !== Room::TYPE_GROUP) {
+		if ($oldType !== Room::TYPE_GROUP) {
 			throw new TypeException(TypeException::REASON_TYPE);
 		}
+
+		$this->validateRoomTypeSwitch($room, $oldType, Room::TYPE_PUBLIC, false);
 
 		if ($password === '') {
 			throw new PasswordException(PasswordException::REASON_VALUE, $this->l10n->t('Password needs to be set'));
@@ -867,6 +860,11 @@ class RoomService {
 
 		if ($room->isClassified() && $newState !== Room::LISTABLE_NONE) {
 			throw new ListableException(ListableException::REASON_CLASSIFIED);
+		}
+
+		if ($room->getObjectType() === Room::OBJECT_TYPE_TEAM && $newState !== Room::LISTABLE_NONE) {
+			// Only the members of the team
+			throw new ListableException(ListableException::REASON_TYPE);
 		}
 
 		if (!in_array($room->getType(), [Room::TYPE_GROUP, Room::TYPE_PUBLIC], true)) {
@@ -975,6 +973,32 @@ class RoomService {
 	}
 
 	/**
+	 * @param string $owner Moderator storing uploads of participants without storage, empty to turn them off
+	 * @param int $folderId Guests folder of the moderator, 0 to turn them off
+	 */
+	public function setGuestsFolder(Room $room, string $owner, int $folderId): void {
+		$oldOwner = $room->getGuestsFolderOwner();
+		if ($owner === $oldOwner && $folderId === $room->getGuestsFolderId()) {
+			return;
+		}
+
+		$event = new BeforeRoomModifiedEvent($room, ARoomModifiedEvent::PROPERTY_GUESTS_FOLDER, $owner, $oldOwner);
+		$this->dispatcher->dispatchTyped($event);
+
+		$update = $this->db->getQueryBuilder();
+		$update->update('talk_rooms')
+			->set('guests_folder_owner', $update->createNamedParameter($owner === '' ? null : $owner))
+			->set('guests_folder_id', $update->createNamedParameter($folderId, IQueryBuilder::PARAM_INT))
+			->where($update->expr()->eq('id', $update->createNamedParameter($room->getId(), IQueryBuilder::PARAM_INT)));
+		$update->executeStatement();
+
+		$room->setGuestsFolder($owner, $folderId);
+
+		$event = new RoomModifiedEvent($room, ARoomModifiedEvent::PROPERTY_GUESTS_FOLDER, $owner, $oldOwner);
+		$this->dispatcher->dispatchTyped($event);
+	}
+
+	/**
 	 * Set the ID of the language to use for live transcriptions in the given
 	 * room.
 	 *
@@ -1057,7 +1081,9 @@ class RoomService {
 			throw new DescriptionException(DescriptionException::REASON_VALUE);
 		}
 
-		if ($room->getType() === Room::TYPE_ONE_TO_ONE || $room->getType() === Room::TYPE_ONE_TO_ONE_FORMER) {
+		if ($room->getType() === Room::TYPE_ONE_TO_ONE
+			|| $room->getType() === Room::TYPE_ONE_TO_ONE_FORMER
+			|| $room->getObjectType() === Room::OBJECT_TYPE_VIDEO_VERIFICATION) {
 			throw new DescriptionException(DescriptionException::REASON_TYPE);
 		}
 
@@ -1080,7 +1106,7 @@ class RoomService {
 	 * @param string $password Currently it is only allowed to have a password for Room::TYPE_PUBLIC
 	 * @throws PasswordException
 	 */
-	public function setPassword(Room $room, string $password): void {
+	public function setPassword(Room $room, #[SensitiveParameter] string $password): void {
 		if ($room->getType() !== Room::TYPE_PUBLIC) {
 			throw new PasswordException(PasswordException::REASON_TYPE);
 		}
@@ -1118,7 +1144,7 @@ class RoomService {
 	/**
 	 * @return array{result: ?bool, url: string}
 	 */
-	public function verifyPassword(Room $room, string $password): array {
+	public function verifyPassword(Room $room, #[SensitiveParameter] string $password): array {
 		$event = new RoomPasswordVerifyEvent($room, $password);
 		$this->dispatcher->dispatchTyped($event);
 
@@ -1314,7 +1340,7 @@ class RoomService {
 
 		if ($room->getActiveSince() instanceof \DateTime) {
 			// Call is already active, just someone upgrading the call flags
-			$room->setActiveSince($room->getActiveSince(), $callFlag);
+			$room->setCallFlag($callFlag);
 
 			$event = new RoomModifiedEvent($room, ARoomModifiedEvent::PROPERTY_IN_CALL, $callFlag, $oldCallFlag);
 			$this->dispatcher->dispatchTyped($event);
@@ -1329,7 +1355,8 @@ class RoomService {
 			->andWhere($update->expr()->isNull('active_since'));
 		$result = (bool)$update->executeStatement();
 
-		$room->setActiveSince($since, $callFlag);
+		$room->setActiveSince($since);
+		$room->setCallFlag($callFlag);
 
 		if (!$result) {
 			// Lost the race, someone else updated the database
@@ -1574,6 +1601,22 @@ class RoomService {
 			->where($delete->expr()->eq('room_id', $delete->createNamedParameter($room->getId(), IQueryBuilder::PARAM_INT)));
 		$delete->executeStatement();
 
+		// Delete bans
+		$delete = $this->db->getQueryBuilder();
+		$delete->delete('talk_bans')
+			->where($delete->expr()->eq('room_id', $delete->createNamedParameter($room->getId(), IQueryBuilder::PARAM_INT)));
+		$delete->executeStatement();
+
+		// Delete bot installations
+		$delete = $this->db->getQueryBuilder();
+		$delete->delete('talk_bots_conversation')
+			->where($delete->expr()->eq('token', $delete->createNamedParameter($room->getToken())));
+		$delete->executeStatement();
+
+		// AvatarService depends on RoomService, so can not use DI
+		$avatarService = Server::get(AvatarService::class);
+		$avatarService->deleteAvatarFolder($room);
+
 		// Clear share access cache
 		foreach ($userIds as $userId) {
 			$user = new LazyUser($userId, $this->userManager);
@@ -1612,13 +1655,15 @@ class RoomService {
 	}
 
 	/**
-	 * @param Room $room
-	 * @param int $oldType
-	 * @param int $newType
-	 * @param bool $allowSwitchingOneToOne
-	 * @return void
+	 * @throws TypeException With the matching reason
 	 */
 	public function validateRoomTypeSwitch(Room $room, int $oldType, int $newType, bool $allowSwitchingOneToOne): void {
+		if ($room->isClassified() && $newType === Room::TYPE_PUBLIC) {
+			// Classified conversations can never be turned into a public link
+			// (which would also allow guest access).
+			throw new TypeException(TypeException::REASON_CLASSIFIED);
+		}
+
 		if (!$allowSwitchingOneToOne && $oldType === Room::TYPE_ONE_TO_ONE) {
 			throw new TypeException(TypeException::REASON_TYPE);
 		}
@@ -1645,6 +1690,10 @@ class RoomService {
 
 		if ($room->getObjectType() === BreakoutRoom::PARENT_OBJECT_TYPE) {
 			throw new TypeException(TypeException::REASON_BREAKOUT_ROOM);
+		}
+
+		if ($room->getObjectType() === Room::OBJECT_TYPE_TEAM) {
+			throw new TypeException(TypeException::REASON_TYPE);
 		}
 	}
 

@@ -12,6 +12,8 @@ use OCA\Talk\Matrix\Client\Crypto\Base64;
 use OCA\Talk\Matrix\Client\Crypto\CryptoException;
 use OCA\Talk\Matrix\Client\Crypto\Kdf;
 use OCA\Talk\Matrix\Client\Crypto\Keys;
+use OCA\Talk\Matrix\Client\Crypto\ReplayedMessageException;
+use SensitiveParameter;
 
 /**
  * An Olm double-ratchet session between two devices (Olm spec, version 3).
@@ -65,16 +67,17 @@ final class Session {
 	 * was authenticated, so forged messages can not use up the keys.
 	 *
 	 * @param string|null $expectedIdentityKey when known (sender_key of the event), must match the message
-	 * @return array{session: self, plaintext: string}
+	 * @param bool $removeOneTimeKey false when the caller removes it after checking the content
+	 * @return array{session: self, plaintext: string, oneTimeKeyId: ?string} oneTimeKeyId is null for the fallback key
 	 */
-	public static function fromPreKeyMessage(Account $ourAccount, string $base64Body, ?string $expectedIdentityKey = null): array {
+	public static function fromPreKeyMessage(Account $ourAccount, string $base64Body, ?string $expectedIdentityKey = null, bool $removeOneTimeKey = true): array {
 		$preKeyMessage = Base64::decode($base64Body);
 		[$session, $oneTimeId] = self::createInbound($ourAccount, $preKeyMessage, $expectedIdentityKey);
 		$plaintext = $session->decrypt(Message::TYPE_PREKEY, $base64Body);
-		if ($oneTimeId !== null) {
+		if ($oneTimeId !== null && $removeOneTimeKey) {
 			$ourAccount->removeOneTimeKey($oneTimeId);
 		}
-		return ['session' => $session, 'plaintext' => $plaintext];
+		return ['session' => $session, 'plaintext' => $plaintext, 'oneTimeKeyId' => $oneTimeId];
 	}
 
 	/**
@@ -106,7 +109,7 @@ final class Session {
 		} catch (CryptoException) {
 			return false;
 		}
-		return self::computeSessionId($fields['identityKey'], $fields['baseKey'], $fields['oneTimeKey']) === $this->sessionId;
+		return hash_equals($this->sessionId, self::computeSessionId($fields['identityKey'], $fields['baseKey'], $fields['oneTimeKey']));
 	}
 
 	public function getId(): string {
@@ -132,9 +135,7 @@ final class Session {
 		$ciphertext = Kdf::aesCbcEncrypt($aesKey, $iv, $plaintext);
 		$body = Message::encodeBody($chain['key']['public'], $chain['index'], $ciphertext);
 		$message = $body . substr(Kdf::hmac($macKey, $body), 0, Message::MAC_LENGTH);
-		$chain['chainKey'] = Kdf::hmac($chain['chainKey'], "\x02");
-		$chain['index']++;
-		$this->senderChain = $chain;
+		$this->senderChain = ['key' => $chain['key'], 'chainKey' => Kdf::hmac($chain['chainKey'], "\x02"), 'index' => $chain['index'] + 1];
 
 		if ($this->pendingOneTimeKey !== null) {
 			return ['type' => Message::TYPE_PREKEY, 'body' => Base64::encode(Message::encodePreKey($this->pendingOneTimeKey, (string)$this->pendingBaseKey, (string)$this->pendingIdentityKey, $message))];
@@ -199,7 +200,7 @@ final class Session {
 
 		$chain = $this->receiverChains[$chainIndex];
 		if ($message['chainIndex'] < $chain['index']) {
-			throw new CryptoException('Message key already used (index ' . $message['chainIndex'] . ' < ' . $chain['index'] . ')');
+			throw new ReplayedMessageException('Message key already used (index ' . $message['chainIndex'] . ' < ' . $chain['index'] . ')');
 		}
 		if ($message['chainIndex'] - $chain['index'] > self::MAX_MESSAGE_GAP) {
 			throw new CryptoException('Too many skipped messages');
@@ -223,7 +224,7 @@ final class Session {
 	}
 
 	/** @param array{ratchetKey: string, chainIndex: int, ciphertext: string, body: string, mac: string} $message */
-	private function decryptWithMessageKey(string $messageKey, array $message): string {
+	private function decryptWithMessageKey(#[SensitiveParameter] string $messageKey, array $message): string {
 		[$aesKey, $macKey, $iv] = Kdf::messageKeys($messageKey, self::KEYS_INFO);
 		$expected = substr(Kdf::hmac($macKey, $message['body']), 0, Message::MAC_LENGTH);
 		if (!hash_equals($expected, $message['mac'])) {
@@ -232,13 +233,13 @@ final class Session {
 		return Kdf::aesCbcDecrypt($aesKey, $iv, $message['ciphertext']);
 	}
 
-	private function initialiseAsAlice(string $secret): void {
+	private function initialiseAsAlice(#[SensitiveParameter] string $secret): void {
 		$derived = Kdf::hkdf($secret, 64, self::ROOT_INFO);
 		$this->rootKey = substr($derived, 0, 32);
 		$this->senderChain = ['key' => Keys::curve25519KeyPair(), 'chainKey' => substr($derived, 32), 'index' => 0];
 	}
 
-	private function initialiseAsBob(string $secret, string $theirRatchetKey): void {
+	private function initialiseAsBob(#[SensitiveParameter] string $secret, string $theirRatchetKey): void {
 		$derived = Kdf::hkdf($secret, 64, self::ROOT_INFO);
 		$this->rootKey = substr($derived, 0, 32);
 		$this->receiverChains = [['ratchetKey' => $theirRatchetKey, 'chainKey' => substr($derived, 32), 'index' => 0]];
@@ -272,7 +273,7 @@ final class Session {
 		], JSON_THROW_ON_ERROR);
 	}
 
-	public static function unpickle(string $pickle): self {
+	public static function unpickle(#[SensitiveParameter] string $pickle): self {
 		$d = json_decode($pickle, true);
 		if (!is_array($d) || ($d['v'] ?? 0) !== 1) {
 			throw new CryptoException('Invalid session pickle');

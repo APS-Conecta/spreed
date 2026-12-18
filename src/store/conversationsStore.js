@@ -582,11 +582,11 @@ const actions = {
 					await makeLegacyConversationPublic(token)
 				}
 				conversation.type = CONVERSATION.TYPE.PUBLIC
-				showSuccess(t('spreed', 'You allowed guests'))
+				showSuccess(t('spreed', 'You allowed guests to join via link'))
 			} else {
 				await makeConversationPrivate(token)
 				conversation.type = CONVERSATION.TYPE.GROUP
-				showSuccess(t('spreed', 'You disallowed guests'))
+				showSuccess(t('spreed', 'You disallowed guests to join via link'))
 			}
 			commit('addConversation', conversation)
 		} catch (error) {
@@ -787,6 +787,7 @@ const actions = {
 			commit('addConversation', response.data.ocs.data)
 		} catch (error) {
 			console.error('Error while updating webinar lobby: ', error)
+			throw error
 		}
 	},
 
@@ -1286,12 +1287,8 @@ const actions = {
 	},
 
 	async setMessageExpiration({ commit }, { token, seconds }) {
-		try {
-			await setMessageExpiration(token, seconds)
-			commit('setMessageExpiration', { token, seconds })
-		} catch (error) {
-			console.error('Error while setting conversation message expiration: ', error)
-		}
+		await setMessageExpiration(token, seconds)
+		commit('setMessageExpiration', { token, seconds })
 	},
 
 	async setCallPermissions(context, { token, permissions }) {

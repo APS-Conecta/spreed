@@ -34,14 +34,6 @@
 			<errorLevel type="error">
 				<directory name="lib"/>
 			</errorLevel>
-			<errorLevel type="suppress">
-				<referencedMethod name="OCP\IConfig::getAppValue"/>
-				<referencedMethod name="OCP\IConfig::setAppValue"/>
-				<referencedMethod name="OCP\IConfig::deleteAppValue"/>
-				<referencedMethod name="OCP\IConfig::getUserValue"/>
-				<referencedMethod name="OCP\IConfig::setUserValue"/>
-				<referencedMethod name="OCP\IConfig::getUserValueForUsers"/>
-			</errorLevel>
 		</DeprecatedMethod>
 		<DeprecatedProperty errorLevel="error"/>
 		<DeprecatedTrait errorLevel="error"/>
@@ -66,7 +58,6 @@
 				<referencedClass name="OCA\Circles\Model\Membership" />
 				<referencedClass name="OCA\DAV\CardDAV\PhotoCache" />
 				<referencedClass name="OCA\FederatedFileSharing\AddressHandler" />
-				<referencedClass name="OCA\Files_Sharing\SharedStorage" />
 				<referencedClass name="Stecman\Component\Symfony\Console\BashCompletion\CompletionContext" />
 			</errorLevel>
 		</UndefinedClass>
@@ -111,4 +102,7 @@
 		<file name="tests/stubs/GuzzleHttp_Psr7_Response.php" />
 		<file name="tests/stubs/GuzzleHttp_Psr7_Stream.php" />
 	</stubs>
+	<plugins>
+		<pluginClass class="Nextcloud\Psalm\Plugin"/>
+	</plugins>
 </psalm>

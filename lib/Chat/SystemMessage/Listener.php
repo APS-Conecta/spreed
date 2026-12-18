@@ -35,6 +35,7 @@ use OCA\Talk\Room;
 use OCA\Talk\RoomAttributes;
 use OCA\Talk\Service\NoteToSelfService;
 use OCA\Talk\Service\ParticipantService;
+use OCA\Talk\Service\PrivateReplyService;
 use OCA\Talk\Service\SampleConversationsService;
 use OCA\Talk\Service\ThreadService;
 use OCA\Talk\TalkSession;
@@ -70,6 +71,7 @@ class Listener implements IEventListener {
 		private readonly ParticipantService $participantService,
 		private readonly MessageParser $messageParser,
 		private readonly ThreadService $threadService,
+		private readonly PrivateReplyService $privateReplyService,
 		private readonly IL10N $l,
 		private readonly LoggerInterface $logger,
 	) {
@@ -135,6 +137,11 @@ class Listener implements IEventListener {
 			// posts a message, so ensureOneToOneRoomIsFilled is not needed here —
 			// it will run when the actual chat message is posted.
 			if ($route === 'ocs.spreed.chat.probeattachmentfolder') {
+				return;
+			}
+
+			// Allowing guest uploads shares the Guests folder for access only
+			if ($route === 'ocs.spreed.room.setguestuploads') {
 				return;
 			}
 
@@ -448,6 +455,9 @@ class Listener implements IEventListener {
 			$replyTo = (int)$metaData['replyTo'];
 			unset($metaData['replyTo']);
 		}
+		$replyToToken = $metaData['replyToToken'] ?? '';
+		unset($metaData['replyToToken']);
+
 		$threadId = null;
 		if (isset($metaData['threadId'])) {
 			$threadId = (int)$metaData['threadId'];
@@ -462,23 +472,49 @@ class Listener implements IEventListener {
 			unset($metaData['threadTitle']);
 		}
 
+		try {
+			$participant = $this->participantService->getParticipant($room, $this->getUserId());
+		} catch (ParticipantNotFoundException) {
+			$participant = null;
+		}
+
+		$parent = null;
+		if ($replyTo !== null && is_string($replyToToken) && $replyToToken !== '') {
+			if ($participant instanceof Participant) {
+				try {
+					$parent = $this->privateReplyService->createParent(
+						$room,
+						$participant,
+						$replyTo,
+						$replyToToken,
+						$participant->getAttendee()->getActorType(),
+						$participant->getAttendee()->getActorId(),
+						$this->timeFactory->getDateTime(),
+						$this->l,
+					);
+				} catch (\InvalidArgumentException|\DomainException) {
+				}
+			}
+			$replyTo = null;
+		}
+
 		$comment = $this->sendSystemMessage(
 			$room,
 			'file_shared',
 			['share' => $share->getId(), 'metaData' => $metaData],
+			$participant,
 			silent: $silent,
 			replyTo: $replyTo,
+			parent: $parent,
 			threadId: $threadId,
 		);
 		$messageId = (int)$comment->getId();
 
 		if ($threadTitle !== '' && $comment->getTopmostParentId() === '0') {
 			$thread = $this->threadService->createThread($room, $messageId, $threadTitle);
-			try {
+			if ($participant instanceof Participant) {
 				// Add to subscribed threads list
-				$participant = $this->participantService->getParticipant($room, $this->getUserId());
 				$this->threadService->setNotificationLevel($participant->getAttendee(), $thread->getId(), Participant::NOTIFY_DEFAULT);
-			} catch (ParticipantNotFoundException) {
 			}
 
 			$this->sendSystemMessage(

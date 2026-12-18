@@ -13,6 +13,7 @@ use OCA\Talk\Config;
 use OCA\Talk\Matrix\Client\Client;
 use OCA\Talk\Matrix\Client\Exception\MatrixException;
 use OCA\Talk\Matrix\Client\Exception\UnknownTokenException;
+use OCA\Talk\Matrix\Client\Model\LoginResult;
 use OCA\Talk\Matrix\Client\Util\Identifier;
 use OCA\Talk\Matrix\ClientFactory;
 use OCA\Talk\Matrix\Model\Account;
@@ -22,6 +23,7 @@ use OCA\Talk\Matrix\Model\HomeserverMapper;
 use OCA\Talk\Matrix\Sync\RoomSyncService;
 use OCP\AppFramework\Db\DoesNotExistException;
 use OCP\AppFramework\Utility\ITimeFactory;
+use OCP\DB\Exception;
 use OCP\Defaults;
 use OCP\ICache;
 use OCP\ICacheFactory;
@@ -78,37 +80,118 @@ class AccountService {
 	}
 
 	/**
-	 * @throws \InvalidArgumentException 'not-allowed' | 'already-linked' | 'homeserver' | 'user'
+	 * @throws \InvalidArgumentException 'not-allowed' | 'already-linked' | 'homeserver' | 'user' | 'matrix'
 	 * @throws MatrixException login failure, ForbiddenException for wrong credentials
 	 */
 	public function link(IUser $user, string $homeserverId, string $matrixUser, #[\SensitiveParameter] string $password): Account {
-		if (!$this->config->canLinkMatrixAccount($user)) {
-			throw new \InvalidArgumentException('not-allowed');
-		}
-		if ($this->getForUser($user->getUID()) !== null) {
-			throw new \InvalidArgumentException('already-linked');
-		}
-		$homeserver = $this->getEnabledHomeserver($homeserverId);
+		$homeserver = $this->getHomeserverToLink($user, $homeserverId);
 
 		try {
 			$mxid = Identifier::normalizeUserId($matrixUser, $homeserver->getServerName());
 		} catch (\InvalidArgumentException) {
 			throw new \InvalidArgumentException('user');
 		}
-		if (strcasecmp(Identifier::serverName($mxid), $homeserver->getServerName()) !== 0) {
+		if (!$this->belongsToHomeserver($mxid, $homeserver)) {
 			throw new \InvalidArgumentException('user');
 		}
 
-		$login = $this->clientFactory->forHomeserver($homeserver)
-			->loginWithPassword(Identifier::localpart($mxid), $password, $this->getDeviceName());
+		$client = $this->clientFactory->forHomeserver($homeserver);
+		$login = $client->loginWithPassword(Identifier::localpart($mxid), $password, $this->getDeviceName());
+		if ($login->userId === '' || !$this->belongsToHomeserver($login->userId, $homeserver)) {
+			$this->logoutQuietly($client, $login->accessToken, $login->userId);
+			throw new \InvalidArgumentException('user');
+		}
+
+		$account = $this->insertAccount($user, $homeserver, $client, $login->userId, $login);
+		$this->cryptoService->initDevice($account, $client->withAccessToken($login->accessToken));
+		return $account;
+	}
+
+	/**
+	 * Link an account with the login token of a single sign-on, the homeserver
+	 * decides which Matrix user it belongs to
+	 *
+	 * @throws \InvalidArgumentException 'not-allowed' | 'already-linked' | 'homeserver' | 'user' | 'matrix'
+	 * @throws MatrixException login failure, ForbiddenException for an invalid or expired token
+	 */
+	public function linkWithLoginToken(IUser $user, string $homeserverId, #[\SensitiveParameter] string $loginToken): Account {
+		$homeserver = $this->getHomeserverToLink($user, $homeserverId);
+
+		$client = $this->clientFactory->forHomeserver($homeserver);
+		$login = $client->loginWithToken($loginToken, $this->getDeviceName());
+		if ($login->userId === '' || !$this->belongsToHomeserver($login->userId, $homeserver)) {
+			$this->logoutQuietly($client, $login->accessToken, $login->userId);
+			throw new \InvalidArgumentException('user');
+		}
+
+		$account = $this->insertAccount($user, $homeserver, $client, $login->userId, $login);
+		$this->cryptoService->initDevice($account, $client->withAccessToken($login->accessToken));
+		return $account;
+	}
+
+	/**
+	 * @throws \InvalidArgumentException 'not-allowed' | 'already-linked' | 'homeserver'
+	 */
+	private function getHomeserverToLink(IUser $user, string $homeserverId): Homeserver {
+		if (!$this->config->canLinkMatrixAccount($user)) {
+			throw new \InvalidArgumentException('not-allowed');
+		}
+		if ($this->getForUser($user->getUID()) !== null) {
+			throw new \InvalidArgumentException('already-linked');
+		}
+		return $this->getEnabledHomeserver($homeserverId);
+	}
+
+	private function belongsToHomeserver(string $mxid, Homeserver $homeserver): bool {
+		try {
+			return strcasecmp(Identifier::serverName($mxid), $homeserver->getServerName()) === 0;
+		} catch (\InvalidArgumentException) {
+			return false;
+		}
+	}
+
+	/**
+	 * A Matrix user can only be linked by one user. This is checked only after
+	 * the homeserver accepted the login, so only someone who can log in as the
+	 * Matrix user learns that linking failed.
+	 *
+	 * @throws \InvalidArgumentException 'matrix' when the Matrix user is linked by another user
+	 */
+	private function insertAccount(IUser $user, Homeserver $homeserver, Client $client, string $mxid, LoginResult $login): Account {
+		try {
+			$this->mapper->getByMxid($mxid);
+			$this->logoutQuietly($client, $login->accessToken, $mxid);
+			throw new \InvalidArgumentException('matrix');
+		} catch (DoesNotExistException) {
+		}
 
 		$account = new Account();
 		$account->setUserId($user->getUID());
 		$account->setHomeserverId((string)$homeserver->getId());
-		$account->setMxid($login->userId !== '' ? $login->userId : $mxid);
+		$account->setMxid($mxid);
 		$account->setAccessToken($this->crypto->encrypt($login->accessToken));
 		$account->setDeviceId($login->deviceId);
-		return $this->mapper->insert($account);
+		try {
+			return $this->mapper->insert($account);
+		} catch (Exception $e) {
+			if ($e->getReason() !== Exception::REASON_UNIQUE_CONSTRAINT_VIOLATION) {
+				throw $e;
+			}
+			// Linked at the same time by another request
+			$this->logoutQuietly($client, $login->accessToken, $mxid);
+			throw new \InvalidArgumentException('matrix');
+		}
+	}
+
+	private function logoutQuietly(Client $client, #[\SensitiveParameter] string $accessToken, string $mxid): void {
+		if ($accessToken === '') {
+			return;
+		}
+		try {
+			$client->withAccessToken($accessToken)->logout();
+		} catch (MatrixException $e) {
+			$this->logger->info('Matrix logout of a rejected login failed for ' . $mxid, ['exception' => $e]);
+		}
 	}
 
 	/**
@@ -119,23 +202,49 @@ class AccountService {
 	 * @throws MatrixException login failure, ForbiddenException for wrong credentials
 	 */
 	public function relogin(IUser $user, Account $account, #[\SensitiveParameter] string $password): Account {
-		if (!$this->config->canLinkMatrixAccount($user)) {
-			throw new \InvalidArgumentException('not-allowed');
-		}
-		$homeserver = $this->getEnabledHomeserver($account->getHomeserverId());
+		$homeserver = $this->getHomeserverToRelogin($user, $account);
 
 		$client = $this->clientFactory->forHomeserver($homeserver);
 		$login = $client->loginWithPassword(Identifier::localpart($account->getMxid()), $password, $this->getDeviceName(), $account->getDeviceId());
-		if ($login->userId !== '' && strcasecmp($login->userId, $account->getMxid()) !== 0) {
-			try {
-				$client->withAccessToken($login->accessToken)->logout();
-			} catch (MatrixException $e) {
-				$this->logger->info('Matrix logout of mismatching re-login failed for ' . $login->userId, ['exception' => $e]);
-			}
+		return $this->applyRelogin($account, $client, $login);
+	}
+
+	/**
+	 * Log in again with the login token of a single sign-on, the device id is
+	 * reused so the device of Talk stays the same
+	 *
+	 * @throws \InvalidArgumentException 'not-allowed' | 'homeserver' | 'user'
+	 * @throws MatrixException login failure, ForbiddenException for an invalid or expired token
+	 */
+	public function reloginWithLoginToken(IUser $user, Account $account, #[\SensitiveParameter] string $loginToken): Account {
+		$homeserver = $this->getHomeserverToRelogin($user, $account);
+
+		$client = $this->clientFactory->forHomeserver($homeserver);
+		$login = $client->loginWithToken($loginToken, $this->getDeviceName(), $account->getDeviceId());
+		return $this->applyRelogin($account, $client, $login);
+	}
+
+	/**
+	 * @throws \InvalidArgumentException 'not-allowed' | 'homeserver'
+	 */
+	private function getHomeserverToRelogin(IUser $user, Account $account): Homeserver {
+		if (!$this->config->canLinkMatrixAccount($user)) {
+			throw new \InvalidArgumentException('not-allowed');
+		}
+		return $this->getEnabledHomeserver($account->getHomeserverId());
+	}
+
+	/**
+	 * @throws \InvalidArgumentException 'user' when the login belongs to another Matrix user
+	 */
+	private function applyRelogin(Account $account, Client $client, LoginResult $login): Account {
+		if ($login->userId === '' || strcasecmp($login->userId, $account->getMxid()) !== 0) {
+			$this->logoutQuietly($client, $login->accessToken, $login->userId);
 			throw new \InvalidArgumentException('user');
 		}
 
-		if ($login->deviceId !== $account->getDeviceId()) {
+		$newDevice = $login->deviceId !== $account->getDeviceId();
+		if ($newDevice) {
 			// The keys belong to the old device
 			$this->cryptoService->wipe($account);
 		}
@@ -146,6 +255,9 @@ class AccountService {
 		$account = $this->mapper->update($account);
 		$this->notificationManager->markProcessed($this->getReloginNotification($account));
 		$this->connectionCache->set((string)$account->getId(), 1, self::CONNECTION_CHECK_TTL);
+		if ($newDevice) {
+			$this->cryptoService->initDevice($account, $client->withAccessToken($login->accessToken));
+		}
 		return $account;
 	}
 
@@ -170,7 +282,13 @@ class AccountService {
 		}
 
 		try {
-			$this->getClient($account, 10)->whoami();
+			$userId = $this->getClient($account, 10)->whoami();
+			if ($userId !== $account->getMxid()) {
+				// The details are for the administrator, the user only needs to log in again
+				$this->logger->warning('Matrix access token of ' . $account->getMxid() . ' belongs to ' . ($userId !== '' ? $userId : 'no user') . ', a new login is needed');
+				$this->markTokenInvalid($account, 'The access token is not valid for this Matrix account');
+				return false;
+			}
 			$connected = true;
 		} catch (UnknownTokenException $e) {
 			$this->markTokenInvalid($account, $e->getMessage());
